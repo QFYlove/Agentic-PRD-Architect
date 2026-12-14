@@ -44,12 +44,15 @@ Each project has two spaces: **Requirements** and **Document**.
 8. **Targeted optimisation.** The Optimizer proposes edits only for accepted
    findings. The user picks which edits to apply; applying creates a new
    version. Sections the user wrote are never changed without that choice.
-9. **Edit and recheck.** Saving a section runs a deterministic impact check:
-   related findings become stale and dependent sections are flagged, so only
-   those need a recheck. Formatting-only edits trigger nothing.
-10. **Versions, quality, export.** Append-only versions with section-level
-    diffs, four quality views, and Markdown export with internal markers and
-    requirement codes removed.
+9. **Save the draft.** Saving a section persists the edit immediately, without
+   running reviewers or changing the published copy. Related findings and
+   dependent sections are flagged when an edit may affect them.
+10. **Review and publish.** When ready to deliver, run one full review of the
+    saved draft, including affected sections and earlier findings. Once all four
+    reviewers finish and outstanding issues are handled, explicitly publish or
+    update the delivery copy. History lets you read, compare or download earlier
+    versions without leaving the editor. A scoped check is optional feedback
+    while other sections are unfinished, not a prerequisite for publication.
 
 Steps 4–10 can be revisited in any order.
 

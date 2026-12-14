@@ -113,14 +113,16 @@ Stale. Users set the first five; Resolved and Stale come from checks.
 - The Optimizer only produces proposals. The user applies all or some of them;
   a section changed after the proposal is skipped, not overwritten.
 - Saving a section classifies the change (format, description, feature, rule,
-  positioning, constraint). Formatting changes do nothing; others mark related
-  findings stale and flag dependent sections for a scoped recheck.
+  positioning, constraint) without a model call. Formatting changes do not mark
+  findings stale. Other edits can flag findings and dependent sections. A full
+  review before publication includes those checks; no scoped precheck is needed.
 
 ## 7. Versions, quality, export
 
 - Versions are append-only and linear, with author, reason, related findings,
   and section-level diffs. A review saves a version first if the text changed,
-  so every review result points at what it read.
+  so every review result points at what it read. Saving persists a draft; only
+  an explicit publication after a complete review updates the delivery copy.
 - Four quality views, all computed by code: document quality, requirement
   maturity, implementation readiness, open risks and blockers. No data means
   no number.
