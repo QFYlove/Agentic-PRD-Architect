@@ -155,7 +155,8 @@ def classify(kwargs: dict[str, Any]) -> tuple[str, str | None, int | None]:
         return "generator", None, version
     if payload.get("task") == _REPAIR_TASK:
         return "repair", role, None
-    if "evaluation" in payload:
+    if role is None and ("findings" in payload or "evaluation" in payload):
+        # Current requests send de-duplicated findings, not the full evaluation.
         return "optimizer", None, version
     if role is not None and "prd" in payload:
         return f"{role}_reviewer", role, version
