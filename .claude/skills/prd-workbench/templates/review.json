@@ -1,0 +1,7 @@
+{
+  "base_sha256": "<use the base command on the reviewed PRD before reading it for review>",
+  "protected_lines": [],
+  "human_turns": {},
+  "findings": [],
+  "decisions": []
+}
