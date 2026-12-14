@@ -1,18 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { BriefView } from "./Brief";
 import { OutlineView } from "./Outline";
+import { VersionHistory } from "./VersionHistory";
 import { ReviewPanel } from "./Review";
 import { api, errorText, V3Error } from "./api";
 import { running, type ProjectStore } from "./store";
-import type {
-  DiffSection,
-  Finding,
-  Quality,
-  Section,
-  Sources,
-  VersionDetail,
-} from "./types";
-import { Icon, Markdown, quoteOf, timeText, useToast, type Mark } from "./ui";
+import type { Finding, Quality, Section, Sources } from "./types";
+import { Icon, Markdown, quoteOf, useToast, type Mark } from "./ui";
 
 type Side = "notes" | "sources" | "quality";
 const MARKED = ["open", "stale", "accepted", "modified"];
@@ -87,19 +81,13 @@ function Editor({
   );
   const [focus, setFocus] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [historic, setHistoric] = useState<VersionDetail | null>(null);
-  const [compare, setCompare] = useState<{
-    a: number;
-    b: number;
-    rows: DiffSection[];
-  } | null>(null);
-  const [menu, setMenu] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [sectionFilter, setSectionFilter] = useState<string | null>(null);
 
   const generating = running(store, "generate");
   const reviewing = running(store, "review");
   const latest = data.versions[0];
-  const readOnly = historic !== null || compare !== null;
   const openFindings = data.findings.filter(
     (f) => f.status === "open" || f.status === "stale",
   );
@@ -107,7 +95,6 @@ function Editor({
   const planned = sections.filter((s) => s.status === "planned");
   const written = sections.filter((s) => s.body.trim()).length;
   const human = sections.filter((s) => s.origin === "human").length;
-  const recheck = sections.filter((s) => s.needs_recheck);
 
   const marksFor = (section: Section): Mark[] =>
     data.findings
@@ -136,9 +123,6 @@ function Editor({
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  const recheckSections = (codes: string[]) =>
-    void store.startJob(() => api.review(projectId, codes), "复查");
-
   const save = async (section: Section, body: string): Promise<boolean> => {
     try {
       const result = await api.saveSection(section.id, {
@@ -148,26 +132,18 @@ function Editor({
       setEditing(null);
       await store.reload();
       const { impact } = result;
-      if (impact.change === "format") {
-        toast({ text: "已保存。只改了格式，不需要复查。" });
-      } else {
-        const names = impact.sections
-          .map((code) => sections.find((s) => s.code === code))
-          .filter((s): s is Section => Boolean(s))
-          .map((s) => `第 ${s.num} 节「${s.title}」`);
-        const stale = impact.stale.length
-          ? `，${impact.stale.length} 条审查意见需要重新确认`
-          : "";
-        toast({
-          text: names.length
-            ? `已保存${stale}。这次修改可能影响 ${names.join("、")}。`
-            : `已保存${stale}。`,
-          action: {
-            label: "复查这些章节",
-            run: () => recheckSections([section.code, ...impact.sections]),
-          },
-        });
-      }
+      const affected = sections
+        .filter((s) => impact.sections.includes(s.code))
+        .map((s) => `第 ${s.num} 节「${s.title}」`);
+      toast({
+        text: [
+          "已保存到草稿。",
+          affected.length ? `这次修改可能影响${affected.join("、")}。` : "",
+          impact.stale.length
+            ? `${impact.stale.length} 条原有意见待核对。`
+            : "",
+        ].join(""),
+      });
       return true;
     } catch (error) {
       if (error instanceof V3Error && error.code === "SECTION_CHANGED") {
@@ -178,19 +154,47 @@ function Editor({
     }
   };
 
-  const exportMd = async () => {
+  const published = data.summary?.published_version;
+  const action = data.summary?.delivery_action;
+  const isDelivered = data.summary?.stage === "deliver";
+  const busy = editing !== null || submitting || running(store);
+  const reviewDraft = (scope?: string[]) =>
+    store.startJob(
+      () => api.review(projectId, scope),
+      scope ? "章节检查" : "全文审查",
+    );
+  const advance = async () => {
+    if (busy) return;
+    setSubmitting(true);
     try {
-      const text = await api.exportMarkdown(projectId, historic?.number);
+      if (action === "publish" && latest) {
+        await store.act(
+          () => api.publish(projectId, latest.number),
+          `已发布 v${latest.number}，后续编辑不会改动这份交付稿。`,
+        );
+      } else if (action === "review") {
+        await reviewDraft();
+      } else if (action === "decide") {
+        setSectionFilter(null);
+        setSide("notes");
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const exportMd = async (version?: number, legacy = false) => {
+    try {
+      const text = await api.exportMarkdown(projectId, version);
       const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      const label = historic
-        ? `v${historic.number}`
-        : latest
-          ? `v${latest.number}`
-          : "draft";
+      const label =
+        version === undefined
+          ? "draft"
+          : `v${version}${legacy ? "-legacy" : ""}`;
       link.href = url;
-      link.download = `${(data.sections?.title ?? "PRD").replace(/[\\/:*?"<>|]/g, "")}-${label}.md`;
+      link.download = `PRD-${data.summary!.code}-${label}.md`;
       link.click();
       URL.revokeObjectURL(url);
       toast({ text: `已导出 ${link.download}` });
@@ -198,15 +202,6 @@ function Editor({
       toast({ text: errorText(error), error: true });
     }
   };
-
-  const shown: Section[] = historic
-    ? historic.sections.map((s, i) => ({
-        ...(sections.find((c) => c.code === s.code) ?? sections[0]!),
-        ...s,
-        id: `h-${s.code}`,
-        position: i,
-      }))
-    : sections;
 
   const classes = ["docview"];
   if (outline) classes.push("has-outline");
@@ -226,57 +221,26 @@ function Editor({
         </button>
         {switcher}
 
-        <div className="dtool__version">
-          <button
-            type="button"
-            className="vbtn"
-            aria-expanded={menu}
-            onClick={() => setMenu((v) => !v)}
-            disabled={data.versions.length === 0}
-          >
-            <b>
-              {historic
-                ? `v${historic.number}`
-                : latest
-                  ? `v${latest.number}`
-                  : "草稿"}
-            </b>
-            <span>
-              {historic
-                ? `${historic.actor} · ${timeText(historic.created_at)}`
-                : latest
-                  ? `${latest.actor} · ${timeText(latest.created_at)}`
-                  : "还没有保存版本"}
-            </span>
-            {data.versions.length > 0 && <Icon name="down" />}
-          </button>
-          {menu && (
-            <VersionMenu
-              store={store}
-              current={historic?.number ?? null}
-              onPick={async (n) => {
-                setMenu(false);
-                setCompare(null);
-                setEditing(null);
-                if (latest && n === latest.number) {
-                  setHistoric(null);
-                  return;
-                }
-                setHistoric(await api.version(projectId, n));
-              }}
-              onCompare={async (a, b) => {
-                setMenu(false);
-                setHistoric(null);
-                setEditing(null);
-                const diff = await api.diff(projectId, a, b);
-                setCompare({ a, b, rows: diff.sections });
-              }}
-              onClose={() => setMenu(false)}
-            />
-          )}
-        </div>
+        <button
+          type="button"
+          className="vbtn"
+          aria-haspopup="dialog"
+          onClick={() => setHistoryOpen(true)}
+        >
+          版本记录
+        </button>
+        {historyOpen && (
+          <VersionHistory
+            projectId={projectId}
+            versions={data.versions}
+            published={published ?? null}
+            canExportDraft={written > 0 && !editing}
+            onExport={exportMd}
+            onClose={() => setHistoryOpen(false)}
+          />
+        )}
 
-        {!readOnly && human > 0 && (
+        {human > 0 && (
           <span className="dtool__state">
             <i aria-hidden="true" />
             你写过 {human} 个章节
@@ -289,32 +253,6 @@ function Editor({
         )}
 
         <span className="dtool__end">
-          {!readOnly && written > 0 && (
-            <button
-              type="button"
-              className="btn btn--text"
-              onClick={() => {
-                const note =
-                  window.prompt("这个版本改了什么？（可选）", "") ?? null;
-                if (note === null) return;
-                void store.act(
-                  () => api.saveVersion(projectId, note),
-                  "已保存为新版本。",
-                );
-              }}
-            >
-              保存版本
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn--text"
-            disabled={written === 0}
-            onClick={() => void exportMd()}
-          >
-            <Icon name="download" />
-            导出
-          </button>
           <button
             type="button"
             className={
@@ -347,7 +285,7 @@ function Editor({
       {outline && (
         <nav className="outline" aria-label="目录">
           <ol>
-            {shown.map((s) => {
+            {sections.map((s) => {
               const open = data.findings.some(
                 (f) =>
                   f.related_sections.includes(s.code) &&
@@ -380,31 +318,59 @@ function Editor({
       )}
 
       <article className="paper" aria-label="PRD 正文" data-testid="paper">
-        {historic && (
-          <p className="banner">
-            正在查看 v{historic.number}（{historic.note}），只读。
+        <div className="banner delivery-bar" aria-label="交付状态">
+          <div>
+            <strong>
+              {published
+                ? data.summary?.working_matches_published
+                  ? `当前稿与交付稿 v${published} 一致`
+                  : `有未发布的修改 · 交付稿仍是 v${published}`
+                : "当前稿尚未发布"}
+            </strong>
+            <p>
+              {editing
+                ? "正在编辑。保存到草稿不会发布。"
+                : (data.summary?.publish_issue ??
+                  (isDelivered
+                    ? "后续修改不会自动更新交付稿。"
+                    : `审查已完成。发布后，v${latest?.number} 将成为交付稿。`))}
+            </p>
+          </div>
+          {action === "requirements" && !editing && (
+            <a className="btn btn--small" href={`#/p/${projectId}/explore`}>
+              处理需求意见
+            </a>
+          )}
+          {isDelivered && published ? (
             <button
               type="button"
-              className="btn btn--text"
-              onClick={() => setHistoric(null)}
+              className="btn btn--small"
+              onClick={() => void exportMd(published)}
             >
-              回到当前版本
+              下载交付稿
             </button>
-          </p>
-        )}
-        {compare && (
-          <p className="banner">
-            v{compare.a} → v{compare.b} 的改动，只显示有变化的章节。
-            <button
-              type="button"
-              className="btn btn--text"
-              onClick={() => setCompare(null)}
-            >
-              退出对比
-            </button>
-          </p>
-        )}
-        {!readOnly && failed.length > 0 && !generating && (
+          ) : (
+            (action === "publish" ||
+              action === "review" ||
+              action === "decide") && (
+              <button
+                type="button"
+                className="btn btn--primary btn--small"
+                disabled={busy}
+                onClick={() => void advance()}
+              >
+                {action === "publish"
+                  ? published
+                    ? "更新交付稿"
+                    : "发布为交付稿"
+                  : action === "review"
+                    ? "发布前审查全文"
+                    : "处理审查意见"}
+              </button>
+            )
+          )}
+        </div>
+        {failed.length > 0 && !generating && (
           <p className="banner banner--warn" role="alert">
             {failed.length} 个章节没有生成成功，其他章节不受影响。
             <button
@@ -425,34 +391,18 @@ function Editor({
             </button>
           </p>
         )}
-        {!readOnly &&
-          planned.length > 0 &&
-          !generating &&
-          failed.length === 0 && (
-            <p className="banner">
-              还有 {planned.length} 个章节没有内容。
-              <button
-                type="button"
-                className="btn btn--text"
-                disabled={running(store)}
-                onClick={() =>
-                  void store.startJob(() => api.generate(projectId), "生成")
-                }
-              >
-                生成这些章节
-              </button>
-            </p>
-          )}
-        {!readOnly && recheck.length > 0 && !reviewing && (
+        {planned.length > 0 && !generating && failed.length === 0 && (
           <p className="banner">
-            {recheck.length} 个章节修改后还没有复查。
+            还有 {planned.length} 个章节没有内容。
             <button
               type="button"
               className="btn btn--text"
               disabled={running(store)}
-              onClick={() => recheckSections(recheck.map((s) => s.code))}
+              onClick={() =>
+                void store.startJob(() => api.generate(projectId), "生成")
+              }
             >
-              只复查这些章节
+              生成这些章节
             </button>
           </p>
         )}
@@ -461,73 +411,48 @@ function Editor({
           <h1 className="paper__title">{data.sections?.title}</h1>
           <p className="paper__meta">
             {data.summary?.brief_version
-              ? `基于 Product Brief v${data.summary.brief_version}`
+              ? `当前 Product Brief v${data.summary.brief_version}`
               : "导入的 PRD"}{" "}
             · {sections.length} 个章节
           </p>
         </header>
 
-        {compare ? (
-          compare.rows.length === 0 ? (
-            <p className="quiet">两个版本没有差别。</p>
-          ) : (
-            compare.rows.map((row) => (
-              <section key={row.code} className="sec">
-                <header className="sec__head">
-                  <h2 className="sec__title">
-                    <span className="sec__num">{row.num}</span>
-                    {row.title}
-                  </h2>
-                  <span className="sec__by">
-                    {row.kind === "added"
-                      ? "新增"
-                      : row.kind === "removed"
-                        ? "删除"
-                        : "修改"}
-                  </span>
-                </header>
-                <DiffLines lines={row.lines} />
-              </section>
-            ))
-          )
-        ) : (
-          shown.map((section) => (
-            <SectionView
-              key={section.id}
-              section={section}
-              stream={store.streams[section.code]}
-              marks={readOnly ? [] : marksFor(section)}
-              editing={editing === section.code}
-              canEdit={!readOnly && !generating}
-              noteCount={
-                data.findings.filter(
-                  (f) =>
-                    f.related_sections.includes(section.code) &&
-                    (f.status === "open" || f.status === "stale"),
-                ).length
-              }
-              onEdit={() => setEditing(section.code)}
-              onCancel={() => setEditing(null)}
-              onSave={(body) => save(section, body)}
-              onMark={openFinding}
-              onSources={() => {
-                setActive(section.code);
-                setSide("sources");
-              }}
-              onNotes={() => {
-                setSectionFilter(section.code);
-                setFocus(null);
-                setSide("notes");
-              }}
-              onRetry={() =>
-                void store.startJob(
-                  () => api.generate(projectId, [section.code]),
-                  "重试",
-                )
-              }
-            />
-          ))
-        )}
+        {sections.map((section) => (
+          <SectionView
+            key={section.id}
+            section={section}
+            stream={store.streams[section.code]}
+            marks={marksFor(section)}
+            editing={editing === section.code}
+            canEdit={!generating}
+            noteCount={
+              data.findings.filter(
+                (f) =>
+                  f.related_sections.includes(section.code) &&
+                  (f.status === "open" || f.status === "stale"),
+              ).length
+            }
+            onEdit={() => setEditing(section.code)}
+            onCancel={() => setEditing(null)}
+            onSave={(body) => save(section, body)}
+            onMark={openFinding}
+            onSources={() => {
+              setActive(section.code);
+              setSide("sources");
+            }}
+            onNotes={() => {
+              setSectionFilter(section.code);
+              setFocus(null);
+              setSide("notes");
+            }}
+            onRetry={() =>
+              void store.startJob(
+                () => api.generate(projectId, [section.code]),
+                "重试",
+              )
+            }
+          />
+        ))}
       </article>
 
       {side && (
@@ -536,6 +461,8 @@ function Editor({
             <ReviewPanel
               store={store}
               focus={focus}
+              reviewBusy={busy}
+              onReview={reviewDraft}
               sectionFilter={sectionFilter}
               onClearSection={() => setSectionFilter(null)}
               onFocus={(code) => {
@@ -564,102 +491,6 @@ function Editor({
         </aside>
       )}
     </div>
-  );
-}
-
-function VersionMenu({
-  store,
-  current,
-  onPick,
-  onCompare,
-  onClose,
-}: {
-  store: ProjectStore;
-  current: number | null;
-  onPick: (n: number) => void;
-  onCompare: (a: number, b: number) => void;
-  onClose: () => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [onClose]);
-  const versions = store.data.versions;
-  const latest = versions[0];
-  return (
-    <div className="menu" ref={ref} role="menu">
-      <p className="menu__label">版本历史</p>
-      {versions.map((v) => {
-        const on = (current ?? latest?.number) === v.number;
-        return (
-          <button
-            key={v.id}
-            type="button"
-            role="menuitemradio"
-            aria-checked={on}
-            className={on ? "menu__item is-on" : "menu__item"}
-            onClick={() => onPick(v.number)}
-          >
-            <b>v{v.number}</b>
-            <span className="menu__main">
-              {v.note}
-              <span className="quiet">
-                {v.actor} · {timeText(v.created_at)}
-                {v.finding_codes.length > 0 &&
-                  ` · 处理 ${v.finding_codes.join("、")}`}
-              </span>
-            </span>
-            {v === latest && <span className="menu__tag">最新</span>}
-          </button>
-        );
-      })}
-      {versions.length > 1 && latest && versions[1] && (
-        <>
-          <div className="menu__sep" />
-          <button
-            type="button"
-            role="menuitem"
-            className="menu__item"
-            onClick={() => onCompare(versions[1]!.number, latest.number)}
-          >
-            <span className="menu__main">与 v{versions[1].number} 对比</span>
-          </button>
-        </>
-      )}
-    </div>
-  );
-}
-
-export function DiffLines({ lines }: { lines: DiffSection["lines"] }) {
-  return (
-    <ol className="diff">
-      {lines.map((line, i) => (
-        <li key={i} className={`diff__line diff__line--${line.kind}`}>
-          <span
-            className="diff__sign"
-            aria-label={
-              line.kind === "add"
-                ? "新增"
-                : line.kind === "del"
-                  ? "删除"
-                  : "未改"
-            }
-          >
-            {line.kind === "add" ? "+" : line.kind === "del" ? "−" : ""}
-          </span>
-          <span className="diff__text">{line.text}</span>
-        </li>
-      ))}
-    </ol>
   );
 }
 
@@ -717,7 +548,9 @@ function SectionView({
         {section.origin === "optimized" && (
           <span className="sec__by">按意见修改</span>
         )}
-        {section.needs_recheck && <span className="sec__flag">待复查</span>}
+        {section.needs_recheck && (
+          <span className="sec__flag">改动可能影响本节</span>
+        )}
         {canEdit && !editing && (
           <span className="sec__tools">
             {noteCount > 0 && (
@@ -769,7 +602,7 @@ function SectionView({
               className="btn btn--small"
               onClick={() => void onSave(draft)}
             >
-              保存
+              保存到草稿
             </button>
           </div>
         </div>

@@ -147,7 +147,7 @@ async def test_migration_is_repeatable_backs_up_and_keeps_v2_tables(
     connection.close()
 
     store = ProjectStore(str(path))
-    assert store.open() == [1, 2]
+    assert store.open() == [1, 2, 3]
     store.close()
     again = ProjectStore(str(path))
     assert again.open() == []
@@ -773,7 +773,10 @@ async def test_apply_proposal_versions_and_rechecks(
     change = proposal["changes"][0]
     assert change["before"] and change["after"] and change["reason"]
     applied = (
-        await client.post(f"/api/v3/proposals/{proposal['id']}/apply", json={})
+        await client.post(
+            f"/api/v3/proposals/{proposal['id']}/apply",
+            json={"changes": [change["id"]]},
+        )
     ).json()
     assert applied["conflicts"] == []
     assert applied["findings"] == [chosen["code"]]
@@ -838,7 +841,10 @@ async def test_optimizer_never_overwrites_human_sections(
     )
     assert saved.json()["section"]["origin"] == "human"
     applied = (
-        await client.post(f"/api/v3/proposals/{proposal['id']}/apply", json={})
+        await client.post(
+            f"/api/v3/proposals/{proposal['id']}/apply",
+            json={"changes": [proposal["changes"][0]["id"]]},
+        )
     ).json()
     assert applied["applied"] == []
     assert applied["conflicts"] == [proposal["changes"][0]["id"]]
@@ -856,7 +862,12 @@ async def test_optimizer_never_overwrites_human_sections(
     await accept(client, stale)
     again = await optimize(app, client, project_id)
     assert again["changes"][0]["human_section"] is True
-    await client.post(f"/api/v3/proposals/{again['id']}/apply", json={})
+    assert (
+        await client.post(
+            f"/api/v3/proposals/{again['id']}/apply",
+            json={"changes": [again["changes"][0]["id"]]},
+        )
+    ).is_success
     after = next(
         s for s in await sections(client, project_id) if s["id"] == target["id"]
     )

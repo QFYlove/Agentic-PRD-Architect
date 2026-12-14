@@ -13,6 +13,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from backend.errors import AppError
 from backend.v3.base import Base
+from backend.v3.delivery import Delivery, completed_sections
 from backend.v3.document import Documents
 from backend.v3.explore import Requirements
 from backend.v3.jobs import JobManager
@@ -129,6 +130,10 @@ class SaveVersion(Strict):
     note: str = Field(default="", max_length=200)
 
 
+class PublishVersion(Strict):
+    version: int = Field(ge=1)
+
+
 class ImportPRD(Strict):
     text: str = Field(min_length=1, max_length=200_000)
 
@@ -142,6 +147,7 @@ def job_view(job: Job) -> dict[str, Any]:
 def build_router(store: ProjectStore, jobs: JobManager) -> APIRouter:
     requirements = Requirements(store, jobs)
     documents = Documents(store, jobs)
+    delivery = Delivery(documents)
     reviews = Reviews(store, jobs, documents)
     optimizer = Optimizer(store, jobs, documents)
     quality = Quality(store, jobs)
@@ -172,19 +178,23 @@ def build_router(store: ProjectStore, jobs: JobManager) -> APIRouter:
             for f in findings
         )
         brief = documents.confirmed_brief(project.id) if items else None
-        written = sum(bool(s.body.strip()) for s in sections)
+        written = completed_sections(sections)
         active = jobs.active_for(project.id)
+        publication = delivery.state(project, sections, findings, active)
         if not sections:
             stage = "brief" if brief is not None else "explore"
         elif written < len(sections):
             stage = "prd"
-        elif open_prd or not reviews.results(project.id):
-            stage = "review"
-        else:
+        elif publication.delivered(project):
             stage = "deliver"
+        else:
+            stage = "review"
         return {
             **project.model_dump(mode="json"),
             "stage": stage,
+            "working_matches_published": publication.working_matches_published,
+            "publish_issue": publication.publish_issue,
+            "delivery_action": publication.next_action,
             "counts": {
                 "questions": len(pending_questions),
                 "decide": undecided + open_baseline,
@@ -411,10 +421,10 @@ def build_router(store: ProjectStore, jobs: JobManager) -> APIRouter:
         return job_view(reviews.start_review(project_id, body.sections))
 
     @router.get("/projects/{project_id}/reviews")
-    async def review_results(project_id: str) -> dict[str, Any]:
-        return {
-            "items": [r.model_dump(mode="json") for r in reviews.results(project_id)]
-        }
+    async def review_results(
+        project_id: str, job_id: str | None = None
+    ) -> dict[str, Any]:
+        return reviews.batch(project_id, job_id)
 
     @router.get("/projects/{project_id}/findings")
     async def list_findings(
@@ -488,7 +498,11 @@ def build_router(store: ProjectStore, jobs: JobManager) -> APIRouter:
         version = documents.create_version(
             project_id, source="human", actor="你", note=body.note or "手动保存"
         )
-        return version.model_dump(mode="json", exclude={"sections"})
+        return version.model_dump(mode="json", exclude={"sections", "frozen_markdown"})
+
+    @router.post("/projects/{project_id}/publish")
+    async def publish(project_id: str, body: PublishVersion) -> dict[str, Any]:
+        return summary(delivery.publish(project_id, body.version))
 
     @router.get("/projects/{project_id}/versions/{number}")
     async def get_version(project_id: str, number: int) -> dict[str, Any]:
@@ -504,8 +518,12 @@ def build_router(store: ProjectStore, jobs: JobManager) -> APIRouter:
 
     @router.get("/projects/{project_id}/export.md", response_class=PlainTextResponse)
     async def export(project_id: str, version: int | None = None) -> PlainTextResponse:
-        text = documents.export_markdown(project_id, version)
-        return PlainTextResponse(text, media_type="text/markdown; charset=utf-8")
+        text, filename = delivery.export(project_id, version)
+        return PlainTextResponse(
+            text,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # --- jobs ---------------------------------------------------------------------
 

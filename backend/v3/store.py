@@ -42,6 +42,7 @@ from backend.v3.models import (
     Question,
     RequirementItem,
     ReviewResult,
+    SectionStatus,
 )
 
 M = TypeVar("M", bound=BaseModel)
@@ -183,6 +184,15 @@ MIGRATIONS: tuple[tuple[int, str], ...] = (
         2,
         """
         ALTER TABLE v3_findings ADD COLUMN brief_version INTEGER;
+        """,
+    ),
+    (
+        3,
+        """
+        ALTER TABLE v3_sections ADD COLUMN generation_job_id TEXT;
+        ALTER TABLE v3_sections ADD COLUMN source_brief_version INTEGER;
+        ALTER TABLE v3_projects ADD COLUMN published_version INTEGER;
+        ALTER TABLE v3_versions ADD COLUMN frozen_markdown TEXT;
         """,
     ),
 )
@@ -437,14 +447,122 @@ class ProjectStore:
         )
         self._commit()
 
-    def update(self, model: BaseModel) -> None:
+    def _update_where(
+        self, model: BaseModel, condition: str, params: Sequence[Any]
+    ) -> bool:
         table, key, _ = self._meta(type(model))
         row = self._row(model)
-        assignments = ", ".join(f'"{name}" = ?' for name in row if name != key)
-        values = [value for name, value in row.items() if name != key]
+        row_id = row.pop(key)
+        assignments = ", ".join(f'"{name}" = ?' for name in row)
+        cursor = self._connection.execute(
+            f'UPDATE {table} SET {assignments} WHERE "{key}" = ? AND ({condition})',
+            (*row.values(), row_id, *params),
+        )
+        self._commit()
+        return cursor.rowcount == 1
+
+    def update(self, model: BaseModel) -> None:
+        self._update_where(model, "1 = 1", ())
+
+    def update_section_if_current(
+        self, section: PRDSection, expected_version: int
+    ) -> bool:
+        """Replace a section only at the revision the editor/optimizer read.
+
+        A content edit supersedes a running generation even if the caller read
+        the row between claim and completion (claims do not bump revisions).
+        """
+        section.generation_job_id = None
+        if section.status is SectionStatus.GENERATING:
+            section.status = (
+                SectionStatus.DONE if section.body else SectionStatus.PLANNED
+            )
+            section.error = None
+        return self._update_where(section, "row_version = ?", (expected_version,))
+
+    def claim_generation(self, section: PRDSection, job_id: str) -> bool:
+        cursor = self._connection.execute(
+            "UPDATE v3_sections SET status = 'generating', error = NULL, "
+            "generation_job_id = ? WHERE id = ? AND row_version = ? "
+            "AND generation_job_id IS NULL AND NOT (origin = 'human' AND body != '') "
+            "AND EXISTS (SELECT 1 FROM v3_jobs WHERE id = ? AND status = 'running' "
+            "AND kind = 'generate' AND project_id = v3_sections.project_id)",
+            (job_id, section.id, section.row_version, job_id),
+        )
+        self._commit()
+        return cursor.rowcount == 1
+
+    def finish_generated_section(
+        self, section: PRDSection, expected_version: int, job_id: str
+    ) -> bool:
+        # Write only generation-owned fields. Reordering, for example, may
+        # update the section number without changing its body revision.
+        cursor = self._connection.execute(
+            "UPDATE v3_sections SET status = ?, error = ?, generation_job_id = NULL, "
+            "body = ?, summary = ?, origin = ?, row_version = ?, updated_at = ?, "
+            "source_brief_version = ? WHERE id = ? AND row_version = ? "
+            "AND status = 'generating' AND generation_job_id = ? "
+            "AND EXISTS (SELECT 1 FROM v3_jobs WHERE id = ? AND status = 'running')",
+            (
+                section.status,
+                section.error,
+                section.body,
+                section.summary,
+                section.origin,
+                section.row_version,
+                section.updated_at.isoformat(),
+                section.source_brief_version,
+                section.id,
+                expected_version,
+                job_id,
+                job_id,
+            ),
+        )
+        self._commit()
+        return cursor.rowcount == 1
+
+    def release_interrupted_sections(self, job_id: str | None = None) -> None:
+        """An interrupted owner releases only its own still-generating rows.
+
+        Startup also repairs unowned rows left by pre-ownership releases.
+        No content revision or completed section is changed by this cleanup.
+        """
+        condition = (
+            "generation_job_id = ?"
+            if job_id is not None
+            else "NOT EXISTS (SELECT 1 FROM v3_jobs WHERE id = generation_job_id "
+            "AND status IN ('queued', 'running'))"
+        )
         self._connection.execute(
-            f'UPDATE {table} SET {assignments} WHERE "{key}" = ?',
-            (*values, row[key]),
+            "UPDATE v3_sections SET generation_job_id = NULL, "
+            "status = CASE WHEN origin = 'human' AND body != '' THEN 'done' "
+            "ELSE 'failed' END, error = CASE WHEN origin = 'human' AND body != '' "
+            "THEN NULL ELSE '章节生成已中断，可以重试。' END "
+            f"WHERE status = 'generating' AND ({condition})",
+            (job_id,) if job_id is not None else (),
+        )
+        self._commit()
+
+    def job_is_running(self, job_id: str) -> bool:
+        return bool(
+            self.scalar(
+                "SELECT status = 'running' FROM v3_jobs WHERE id = ?", (job_id,)
+            )
+        )
+
+    def update_active_job(self, job: Job) -> bool:
+        """A late runner/event must never revive an already terminal job."""
+        return self._update_where(job, "status IN ('queued', 'running')", ())
+
+    def append_generation_conflict(
+        self, job_id: str, candidate: dict[str, Any]
+    ) -> None:
+        # Even a runner that outlives cancellation may keep its candidate on
+        # its original job. Never replace that job's terminal state or events.
+        self._connection.execute(
+            "UPDATE v3_jobs SET result = json_insert(json_insert(result, "
+            "'$.conflicts', json_array()), '$.conflicts[#]', json(?)) WHERE id = ?",
+            (json.dumps(candidate, ensure_ascii=False), job_id),
         )
         self._commit()
 

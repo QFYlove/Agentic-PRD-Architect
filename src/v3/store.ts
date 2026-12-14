@@ -10,7 +10,7 @@ import type {
   Meta,
   ProjectSummary,
   Proposal,
-  ReviewResult,
+  ReviewReport,
   SectionList,
   VersionSummary,
 } from "./types";
@@ -24,7 +24,7 @@ export interface ProjectData {
   baseline: Finding[];
   findings: Finding[];
   sections: SectionList | null;
-  reviews: ReviewResult[];
+  reviews: ReviewReport;
   proposals: Proposal[];
   versions: VersionSummary[];
   briefs: Brief[];
@@ -37,7 +37,7 @@ const EMPTY: ProjectData = {
   baseline: [],
   findings: [],
   sections: null,
-  reviews: [],
+  reviews: { batch: null, items: [] },
   proposals: [],
   versions: [],
   briefs: [],
@@ -116,7 +116,7 @@ export function useProjectStore(
         baseline: baseline.items,
         findings: findings.items,
         sections,
-        reviews: reviews.items,
+        reviews,
         proposals: proposals.items,
         versions: versions.items,
         briefs: briefs.items,

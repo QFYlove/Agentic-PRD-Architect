@@ -9,18 +9,20 @@ can set ``confirmed`` or ``rejected``.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from backend.language import detect_output_language
 from backend.v3.base import Base, Invalid, NotFound
 from backend.v3.jobs import JobContext
-from backend.v3.llm import AnalystOutput, ExplorerOutput
+from backend.v3.llm import AnalystFinding, AnalystOutput, ExplorerOutput
 from backend.v3.models import (
     AI_ASSIGNABLE_STATUSES,
     CORE_GROUPS,
     GROUPS,
     AnalystKind,
     Brief,
+    BriefSection,
     Depth,
     EntryMode,
     Finding,
@@ -44,7 +46,12 @@ from backend.v3.models import (
     now,
 )
 from backend.v3.prompts import ANALYST_PROMPT, EXPLORER_PROMPT
-from backend.v3.rules import guard_severity, quote_in, same_problem, similar_text
+from backend.v3.rules import (
+    guard_severity,
+    same_problem,
+    similar_text,
+    strip_internal_refs,
+)
 from backend.v3.store import new_id
 
 #: Rounds of conversation sent to the Explorer. Older rounds live in the baseline.
@@ -203,23 +210,31 @@ class Requirements(Base):
             supplement = supplement.strip()
             if not recorded and not supplement:
                 raise Invalid("EMPTY_TURN", "Answer, skip, or add something first.")
-            content = "\n".join(
-                f"{r['text']}\n{r['answer']}" for r in recorded if r["answer"]
-            )
-            if supplement:
-                content = f"{content}\n{supplement}".strip()
-            self.add_message(
-                Message(
-                    id=new_id(),
-                    project_id=project.id,
-                    round=project.round,
-                    role="user",
-                    kind="answer" if recorded else "supplement",
-                    content=content,
-                    answers=recorded,
-                    created_at=now(),
+            if recorded:
+                self.add_message(
+                    Message(
+                        id=new_id(),
+                        project_id=project.id,
+                        round=project.round,
+                        role="user",
+                        kind="answer",
+                        content="\n".join(r["answer"] for r in recorded if r["answer"]),
+                        answers=recorded,
+                        created_at=now(),
+                    )
                 )
-            )
+            if supplement:
+                self.add_message(
+                    Message(
+                        id=new_id(),
+                        project_id=project.id,
+                        round=project.round,
+                        role="user",
+                        kind="supplement",
+                        content=supplement,
+                        created_at=now(),
+                    )
+                )
         return self.start_explore(
             project, this_round={"answers": recorded, "supplement": supplement}
         )
@@ -246,24 +261,16 @@ class Requirements(Base):
 
     # --- explorer -------------------------------------------------------------
 
-    def _user_texts(self, project_id: str) -> list[str]:
-        texts: list[str] = []
-        for message in self.messages(project_id):
-            if message.role != "user":
-                continue
-            texts.append(message.content)
-            texts.extend(a.get("answer", "") for a in message.answers)
-        return texts
-
     def explorer_payload(
         self, project: Project, this_round: dict[str, Any]
     ) -> dict[str, Any]:
         items = self.items(project.id, include_rejected=True)
         messages = self.messages(project.id)
         recent = [
-            {"round": m.round, "role": m.role, "content": m.content}
+            {"round": m.round, "role": m.role, "content": text}
             for m in messages
             if m.round > project.round - RECENT_ROUNDS
+            for text in (_user_fragments(m) if m.role == "user" else [m.content])
         ]
         focus = [
             {"code": f.code, "title": f.title, "recommendation": f.recommendation}
@@ -319,7 +326,12 @@ class Requirements(Base):
     ) -> dict[str, Any]:
         """Store one Explorer result under the baseline rules. Returns counts."""
         project = self.project(project_id)
-        user_texts = self._user_texts(project_id)
+        user_texts = [
+            (m.round, text)
+            for m in reversed(self.messages(project_id))
+            if m.round <= round_number
+            for text in _user_fragments(m)
+        ]
         all_items = self.items(project_id, include_rejected=True)
         changes: list[dict[str, str]] = []
         dropped = 0
@@ -332,14 +344,15 @@ class Requirements(Base):
                     status = ItemStatus.INFERRED
                 if extracted.group is Group.OPEN:
                     status = ItemStatus.OPEN
-                source = extracted.source_kind
-                quote: str | None = extracted.source_quote.strip() or None
-                if source is SourceKind.USER and not (
-                    quote and quote_in(quote, user_texts)
-                ):
-                    source, quote = SourceKind.AI, None
-                if source is SourceKind.AI:
-                    quote = None
+                quote = extracted.source_quote.strip()
+                cited_round = (
+                    _quote_round(user_texts, quote, extracted.content)
+                    if extracted.source_kind is SourceKind.USER
+                    else None
+                )
+                source = SourceKind.USER if cited_round is not None else SourceKind.AI
+                source_quote = quote if cited_round is not None else None
+                source_round = cited_round if cited_round is not None else round_number
                 target = (
                     next((i for i in all_items if i.code == extracted.code), None)
                     if extracted.code
@@ -359,14 +372,34 @@ class Requirements(Base):
                     dropped += 1
                     continue
                 if target is not None and target.status is not ItemStatus.CONFIRMED:
-                    if target.content == extracted.content and target.status is status:
+                    # A rewritten claim cannot inherit the old quote merely by
+                    # copying it into the model response.
+                    if (
+                        target.content != extracted.content
+                        and source_quote is not None
+                        and source_quote == target.source_quote
+                        and extracted.content not in source_quote
+                    ):
+                        source, source_quote = SourceKind.AI, None
+                        source_round = round_number
+                    if (
+                        target.content == extracted.content
+                        and target.status is status
+                        and target.source_kind is source
+                        and target.source_quote == source_quote
+                        and (
+                            source is SourceKind.AI
+                            or target.source_round == source_round
+                        )
+                    ):
                         continue
                     before = (target.content, target.status)
                     target.content = extracted.content
                     target.status = status
                     target.reason = extracted.reason or target.reason
-                    if source is SourceKind.USER:
-                        target.source_kind, target.source_quote = source, quote
+                    target.source_kind = source
+                    target.source_quote = source_quote
+                    target.source_round = source_round
                     target.updated_at = now()
                     self.store.update(target)
                     self.record_item(
@@ -401,8 +434,8 @@ class Requirements(Base):
                     content=extracted.content,
                     status=status,
                     source_kind=source,
-                    source_round=round_number,
-                    source_quote=quote,
+                    source_round=source_round,
+                    source_quote=source_quote,
                     priority=extracted.priority,
                     reason=reason,
                     links=links,
@@ -588,7 +621,22 @@ class Requirements(Base):
         if priority is not None:
             item.priority = priority
         item.updated_at = now()
+        project = self.project(item.project_id)
         with self.store.transaction():
+            if item.content != before_content:
+                item.source_round = project.round
+                self.add_message(
+                    Message(
+                        id=new_id(),
+                        project_id=project.id,
+                        round=project.round,
+                        role="user",
+                        kind="edit",
+                        content=item.content,
+                        changes=[{"item": item.code, "kind": "updated"}],
+                        created_at=now(),
+                    )
+                )
             self.store.update(item)
             self.record_item(
                 item,
@@ -597,7 +645,7 @@ class Requirements(Base):
                 actor="user",
                 reason=reason,
             )
-            self.touch(self.project(item.project_id))
+            self.touch(project)
         return item
 
     def revisions(self, item_id: str) -> list[ItemRevision]:
@@ -613,20 +661,20 @@ class Requirements(Base):
     # --- analyst --------------------------------------------------------------
 
     def start_analysis(self, project_id: str, brief_id: str | None = None) -> Job:
-        """Run the Product Analyst on the baseline, or on one Brief snapshot.
-
-        A Brief is a frozen copy of the baseline, so checking it is the same
-        job on that copy; the findings remember which Brief version they
-        checked, and drafting a new Brief never removes them.
-        """
+        """Pin either the live baseline or the selected Brief as displayed at start."""
         project = self.project(project_id)
         self.ensure_idle(project_id)
         brief_version: int | None = None
+        sections: dict[str, BriefSection] = {}
         if brief_id is not None:
             brief = self.store.get(Brief, brief_id)
             if brief is None or brief.project_id != project_id:
                 raise NotFound("brief")
             brief_version = brief.version
+            internal = self.internal_codes(project_id)
+            for section in brief.sections:
+                section.text = strip_internal_refs(section.text, internal)
+                sections[section.key] = section
             baseline = [
                 {k: item[k] for k in ("code", "group", "status", "content")}
                 for item in brief.items
@@ -641,13 +689,13 @@ class Requirements(Base):
                 }
                 for i in self.items(project_id)
             ]
-        if not baseline:
+        if not baseline and not sections:
             raise Invalid("BASELINE_EMPTY", "There is nothing to analyse yet.")
         existing = self.findings(
             project_id, "scope = ?", (FindingScope.BASELINE.value,)
         )
-        payload = {
-            "target": "product_brief" if brief_version else "baseline",
+        payload: dict[str, Any] = {
+            "target": "product_brief" if brief_version is not None else "baseline",
             "baseline": baseline,
             "existing_findings": [
                 {
@@ -659,6 +707,17 @@ class Requirements(Base):
                 for f in existing
             ],
         }
+
+        if brief_version is not None:
+            payload["brief"] = {
+                "version": brief_version,
+                "sections": [
+                    s.model_dump(
+                        include={"key", "title", "text", "item_codes", "edited"}
+                    )
+                    for s in sections.values()
+                ],
+            }
 
         async def run(ctx: JobContext) -> dict[str, Any]:
             output = await ctx.structured(
@@ -672,6 +731,7 @@ class Requirements(Base):
                 output,
                 brief_version=brief_version,
                 codes={str(i["code"]) for i in baseline},
+                sections=sections,
             )
 
         return self.jobs.start(
@@ -688,8 +748,9 @@ class Requirements(Base):
         *,
         brief_version: int | None = None,
         codes: set[str] | None = None,
+        sections: dict[str, BriefSection] | None = None,
     ) -> dict[str, Any]:
-        """Admit only findings tied to real baseline codes; never repeat old ones."""
+        """Baseline evidence links to items; Brief evidence quotes the pinned text."""
         if codes is None:
             codes = {i.code for i in self.items(project_id)}
         existing = self.findings(
@@ -701,7 +762,15 @@ class Requirements(Base):
         with self.store.transaction():
             for raw in output.findings:
                 evidence_items = [code for code in raw.evidence_items if code in codes]
-                if not evidence_items:
+                evidence = raw.evidence.strip()
+                if brief_version is not None:
+                    citation = _brief_evidence(raw, sections or {})
+                    if citation is None:
+                        rejected_without_evidence += 1
+                        continue
+                    evidence, linked = citation
+                    evidence_items = [c for c in evidence_items if c in linked]
+                elif not evidence_items:
                     rejected_without_evidence += 1
                     continue
                 if raw.kind is AnalystKind.OPPORTUNITY and raw.opportunity is None:
@@ -728,8 +797,17 @@ class Requirements(Base):
                     # Raised again: keep the one finding (and the user's
                     # decision on it), but record that this Brief was checked.
                     repeated += 1
-                    if brief_version is not None:
+                    if (
+                        brief_version is not None
+                        and match.status is not FindingStatus.REJECTED
+                    ):
                         match.brief_version = brief_version
+                        match.evidence = evidence
+                        match.evidence_verified = True
+                        match.related_items = evidence_items
+                        self.store.replace_links(
+                            project_id, match.code, "affects", evidence_items
+                        )
                         match.updated_at = now()
                         self.store.update(match)
                         added.append(match.code)
@@ -747,7 +825,7 @@ class Requirements(Base):
                     ),
                     title=raw.title.strip(),
                     category=raw.kind.value,
-                    evidence=raw.evidence.strip(),
+                    evidence=evidence,
                     evidence_verified=True,
                     problem=raw.problem.strip(),
                     impact=raw.impact.strip(),
@@ -778,6 +856,14 @@ class Requirements(Base):
                         ),
                     )
                 added.append(finding.code)
+            summary = output.summary.strip()
+            if brief_version is not None:
+                summary = (
+                    f"检查了 Product Brief v{brief_version} 正文："
+                    f"有段落原文支持的发现 {len(added)} 项。"
+                )
+                if rejected_without_evidence:
+                    summary += f"另有 {rejected_without_evidence} 项依据不足，未列入。"
             self.add_message(
                 Message(
                     id=new_id(),
@@ -785,12 +871,7 @@ class Requirements(Base):
                     round=self.project(project_id).round,
                     role="ai",
                     kind="analysis",
-                    content=(
-                        f"检查了 Product Brief v{brief_version}："
-                        if brief_version
-                        else ""
-                    )
-                    + output.summary.strip(),
+                    content=summary,
                     finding_codes=added,
                     created_at=now(),
                 )
@@ -801,6 +882,84 @@ class Requirements(Base):
             "without_evidence": rejected_without_evidence,
             "repeated": repeated,
         }
+
+
+def _brief_evidence(
+    finding: AnalystFinding, sections: dict[str, BriefSection]
+) -> tuple[str, set[str]] | None:
+    """Render only citations that can be located in their named section."""
+    quotes: list[str] = []
+    linked: set[str] = set()
+    for citation in finding.brief_citations:
+        section = sections.get(citation.section_key)
+        quote = citation.quote.strip()
+        if (
+            section is None
+            or not any(c.isalnum() for c in quote)
+            or quote not in section.text
+        ):
+            return None
+        quotes.append(f"{section.title}：「{quote}」")
+        # Item links describe the assembled paragraph, not a subsequent manual
+        # replacement. Do not present those links as sources of the new prose.
+        if not section.edited:
+            linked.update(section.item_codes)
+    return ("；".join(quotes), linked) if quotes else None
+
+
+def _user_fragments(message: Message) -> list[str]:
+    """Return independently quotable inputs, never the AI half of a Q/A pair."""
+    if message.role != "user":
+        return []
+    if message.kind in {"initial", "edit", "supplement"}:
+        return [message.content]
+    if message.kind != "answer" or not message.answers:
+        return []
+    answers = [a for a in message.answers if a.get("kind") == "answer"]
+    parts = [a["answer"] for a in answers if a.get("answer")]
+    # Legacy turns stored Q\nA pairs plus an optional free-text supplement.
+    # Only trust a tail if the entire known prefix and separator match exactly.
+    if any(a.get("kind") not in {"answer", "skip", "unknown"} for a in message.answers):
+        return parts
+    if not answers:
+        return [message.content]  # Skips and unknowns never produced a prefix.
+    if all(a.get("text") and a.get("answer") for a in answers):
+        prefix = "".join(f"{a['text']}\n{a['answer']}\n" for a in answers)
+        if message.content.startswith(prefix):
+            parts.append(message.content[len(prefix) :])
+    return parts
+
+
+_NEGATION = re.compile(
+    r"[不没无未否非]|禁止|拒绝|取消|\b(?:no|not|never|without|none|cannot)\b|n['’]t\b",
+    re.I,
+)
+_CLAUSE_END = re.compile(r"[，,。.!！?？;；\n]")
+
+
+def _quote_round(
+    user_texts: list[tuple[int, str]], quote: str, content: str
+) -> int | None:
+    """Bind to an actual source round. Do not strip negation to get a 'match'."""
+    if not any(c.isalnum() for c in quote):
+        return None
+    for turn, text in user_texts:  # Most recent first, including corrections.
+        pos = text.find(quote)
+        if pos < 0:
+            continue
+        before = _CLAUSE_END.split(text[:pos])[-1]
+        after = _CLAUSE_END.split(text[pos + len(quote) :], maxsplit=1)[0]
+        if _NEGATION.search(before + quote + after) or _NEGATION.search(content):
+            # In a negative context only attribute the literal claim, including
+            # its qualifiers. Paraphrases are still allowed as AI inferences.
+            if (
+                content != quote
+                or not _NEGATION.search(quote)
+                or _NEGATION.search(before)
+            ):
+                return None
+        return turn
+    return None
 
 
 def _default_name(text: str) -> str:

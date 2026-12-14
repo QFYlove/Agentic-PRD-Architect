@@ -95,6 +95,16 @@ export interface ProjectSummary {
   updated_at: string;
   created_at: string;
   stage: Stage;
+  published_version?: number | null;
+  working_matches_published?: boolean;
+  publish_issue?: string | null;
+  delivery_action?:
+    | "wait"
+    | "complete"
+    | "decide"
+    | "requirements"
+    | "review"
+    | "publish";
   counts: {
     questions: number;
     decide: number;
@@ -283,6 +293,7 @@ export interface VersionSummary {
 }
 
 export interface VersionDetail extends VersionSummary {
+  frozen_markdown: string | null;
   sections: {
     code: string;
     num: string;
@@ -300,8 +311,26 @@ export interface DiffSection {
   lines: { kind: "same" | "add" | "del"; text: string }[];
 }
 
+export interface ReviewBatch {
+  job_id: string;
+  status: JobStatus;
+  created_at: string;
+  version_number: number | null;
+  scope: string[];
+  scope_sections: Pick<Section, "code" | "num" | "title">[];
+  missing_reviewers: Reviewer[];
+  previous_job_id: string | null;
+}
+
+export interface ReviewReport {
+  batch: ReviewBatch | null;
+  items: ReviewResult[];
+}
+
 export interface ReviewResult {
   id: string;
+  job_id: string;
+  version_number: number | null;
   reviewer: Reviewer;
   summary: string;
   strengths: string[];
@@ -327,6 +356,7 @@ export interface ProposalChange {
   affected_sections: string[];
   must_preserve: string[];
   human_section: boolean;
+  base_row_version: number;
   warnings: string[];
   state: "pending" | "applied" | "skipped";
 }

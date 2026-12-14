@@ -34,6 +34,15 @@ const STAGES: Stage[] = ["explore", "brief", "prd", "review", "deliver"];
 export function nextStep(p: ProjectSummary): string {
   const c = p.counts;
   if (p.active_job) return "AI 正在处理，完成后会停下来等你";
+  if (p.stage === "deliver" && p.published_version) {
+    return `已发布 v${p.published_version}，可下载交付稿`;
+  }
+  if (p.published_version && !p.working_matches_published) {
+    return `工作稿有变更，上次发布为 v${p.published_version}`;
+  }
+  if (p.stage === "review" && p.publish_issue !== undefined) {
+    return p.publish_issue ?? "审查已完成，可以发布为交付稿";
+  }
   if (c.questions > 0 || c.decide > 0) {
     const parts = [];
     if (c.questions > 0) parts.push(`${c.questions} 个问题等你回答`);
@@ -161,7 +170,7 @@ export function Home() {
               disabled={!text.trim() || busy}
               onClick={() => void start()}
             >
-              {busy ? "正在创建…" : mode === "review" ? "开始审查" : "开始"}
+              {busy ? "正在创建…" : mode === "review" ? "导入 PRD" : "开始"}
               <Icon name="arrow" />
             </button>
           </div>
@@ -191,9 +200,11 @@ export function Home() {
           <Featured project={current} />
         ) : (
           <p className="quiet empty-line">
-            {query
-              ? "没有找到匹配的项目。"
-              : "还没有项目。写下第一个想法就可以开始。"}
+            {done.length > 0
+              ? "没有进行中的项目，已发布版本见下方。"
+              : query
+                ? "没有找到匹配的项目。"
+                : "还没有项目。写下第一个想法就可以开始。"}
           </p>
         )}
 

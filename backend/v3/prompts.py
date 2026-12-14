@@ -43,8 +43,11 @@ ITEMS
 - Extract only what this round adds or changes. To change an existing item, set
   `code` to its code; otherwise leave `code` null.
 - `source_kind` = `user` only when the user said it. Then `source_quote` MUST be
-  an exact, contiguous substring of the user's own words. Anything you deduce is
-  `source_kind` = `ai` with a one-line `reason`.
+  an exact, contiguous substring of one user input. In `this_round.answers`,
+  `text` is the AI's question, only `answer` is the user's wording. Preserve
+  negation and qualifications. A refusal is not a request for the feature
+  mentioned in the question. Each rewrite needs its own supporting quote;
+  anything you deduce is `source_kind` = `ai` with a one-line `reason`.
 - `status`: `inferred` (deduced), `assumption` (unverified premise), `proposed`
   (your suggestion), `open` (a question nobody has answered). Never `confirmed`
   or `rejected`: only the user decides those.
@@ -84,15 +87,22 @@ Look for, in this order of value:
   assumptions to validate. "Add AI features" or generic internet features are
   not opportunities.
 
-When `target` is `product_brief` you are checking a Product Brief before the
-PRD is written: cover positioning, target users, user problems, scenarios,
-goals, solution, missing information, contradictions and open items.
+When `target` is `baseline`, cite the relevant baseline codes in `evidence_items`
+for every finding and explain the basis in `evidence`.
 
-Every finding cites the baseline item codes it is based on in `evidence_items`
-and explains the basis in `evidence`. A finding you cannot tie to an item code
-is not a finding. Zero findings is a correct answer. At most 6 findings. Do not
-repeat anything in `existing_findings`, and never raise again one the user
-rejected.
+When `target` is `product_brief`, check the supplied `brief.version` and its
+actual `brief.sections[].text`, including human edits. The frozen baseline is
+context, not proof of what the Brief says. Cover positioning, target users,
+problems, scenarios, goals, solution, missing information and contradictions.
+Every finding needs `brief_citations`: each is a `section_key` and an exact,
+contiguous `quote` from that section's text. Cite both sides of a conflict.
+For a gap, quote a passage showing why the missing information matters. If you
+cannot locate textual evidence, omit the finding. `evidence_items` may be empty
+(e.g. newly written text); do not invent links. Explain the issue in `problem`.
+
+Zero findings is a correct answer. At most 6 findings. Never raise a rejected
+finding again. For a Brief check, cite an existing unresolved finding again
+only if the supplied text supports it; the system keeps the user's decision.
 
 {UNTRUSTED}
 """.strip()

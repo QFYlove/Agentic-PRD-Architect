@@ -36,10 +36,6 @@
   backdrop-filter: blur(8px);
 }
 
-.dtool__version {
-  position: relative;
-}
-
 .vbtn {
   display: inline-flex;
   align-items: center;
@@ -51,13 +47,7 @@
   color: var(--ink-2);
 }
 
-.vbtn b {
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.vbtn:hover,
-.vbtn[aria-expanded="true"] {
+.vbtn:hover {
   background: var(--hover);
 }
 
@@ -84,60 +74,60 @@
   gap: 6px;
 }
 
-/* Version menu */
-.menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 50;
-  width: 320px;
-  padding: 6px;
+/* History previews are modal, never a second editor mode. */
+.version-history {
+  margin: auto;
+  width: min(44rem, calc(100vw - 24px));
+  max-height: 85dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 20px;
+  border: 1px solid var(--line);
   border-radius: var(--r-lg);
   background: var(--surface);
-  box-shadow:
-    0 0 0 1px var(--line),
-    0 12px 32px rgba(30, 28, 24, 0.12);
-  animation: fade 160ms var(--ease);
+  color: var(--ink);
 }
-
-.menu__label {
-  padding: 6px 10px 4px;
-  font-size: var(--fs-xs);
-  color: var(--ink-3);
+.version-history::backdrop {
+  background: rgb(29 30 32 / 35%);
 }
-
-.menu__item {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) auto;
-  align-items: start;
+.history-head,
+.history-row,
+.history-draft {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: var(--r);
+}
+.history-head h2 {
+  font-size: 1.15rem;
+}
+.history-draft {
+  margin-block: 12px;
+}
+.history-list > li {
+  border-top: 1px solid var(--line);
+}
+.history-pick {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  padding: 10px 0;
+}
+.history-pick span,
+.delivery-bar p {
+  color: var(--ink-2);
   font-size: var(--fs-sm);
 }
-
-.menu__item:hover {
-  background: var(--hover);
+.history-preview {
+  padding: 12px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
 }
-
-.menu__item.is-on {
-  background: var(--select);
+.history-preview > .btn {
+  margin-bottom: 8px;
 }
-
-.menu__main {
-  display: grid;
-}
-
-.menu__tag {
-  font-size: 11px;
-  color: var(--ink-3);
-}
-
-.menu__sep {
-  height: 1px;
-  margin: 6px 4px;
-  background: var(--line);
+.delivery-bar {
+  justify-content: space-between;
 }
 
 /* Outline */
@@ -773,14 +763,9 @@ h3.sec__title {
     gap: 4px;
   }
 
-  .vbtn span,
   .dtool__state,
   .dtool__end .btn--text {
     display: none;
-  }
-
-  .menu {
-    width: calc(100vw - 32px);
   }
 
   .paper {

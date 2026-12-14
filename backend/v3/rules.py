@@ -14,7 +14,14 @@ from backend.scoring import text_overlap
 from backend.v3.models import ChangeClass, Severity
 
 _SPACE = re.compile(r"\s+")
-_MARKUP = re.compile(r"[\s`*_>#|\-:~\[\]()（）【】.,，。;；!！?？、\"'“”‘’]+")
+_BULLET = re.compile(r"(?m)^([ \t]*)[-*+][ \t]+(?=[^\s\d])")
+_HEADING = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+")
+_STRONG = re.compile(r"(\*\*|__)(?=\S)([^\n]*?\S)\1")
+# A change to one of these tokens potentially affects dependent sections, even
+# when the edited heading is simply 'Pricing' or 'Overview'.
+_QUANTITY = re.compile(
+    r"(?:[<>≤≥=≠!≈~～+−–—\-]+\s*)?\d+(?:[.,:/]\d+)*(?:\s*[%％‰])?"
+)
 
 
 def compact(text: str) -> str:
@@ -23,8 +30,16 @@ def compact(text: str) -> str:
 
 
 def semantic_form(text: str) -> str:
-    """Text with Markdown markup, punctuation and whitespace removed."""
-    return _MARKUP.sub("", text or "").casefold()
+    """Ignore only unambiguous visual changes, not arbitrary punctuation.
+
+    Keep token boundaries, case, minus signs, decimal points, table cells,
+    code, and strikethrough. When unsure, review rather than skip an edit.
+    """
+    if "`" in text or "~~~" in text:
+        # Whitespace and markup can be literal data inside code.
+        return text.strip("\n")
+    text = _STRONG.sub(r"\2", _HEADING.sub("", _BULLET.sub(r"\1", text)))
+    return _SPACE.sub(" ", text).strip()
 
 
 def quote_in(quote: str, sources: Iterable[str]) -> bool:
@@ -154,8 +169,8 @@ def changed_lines(before: str, after: str) -> list[str]:
 def classify_change(title: str, before: str, after: str) -> ChangeClass:
     """How much a section edit can change what the document says.
 
-    Formatting-only edits (markup, punctuation, whitespace) change nothing a
-    reviewer judged, so they never mark findings stale or trigger checks.
+    Only demonstrably cosmetic edits bypass review. Numeric changes outside
+    specially named sections still affect business rules.
     """
     if semantic_form(before) == semantic_form(after):
         return ChangeClass.FORMAT
@@ -164,6 +179,8 @@ def classify_change(title: str, before: str, after: str) -> ChangeClass:
         return ChangeClass.POSITIONING
     if any(word in lowered for word in ("约束", "constraint")):
         return ChangeClass.CONSTRAINT
+    if _QUANTITY.findall(semantic_form(before)) != _QUANTITY.findall(semantic_form(after)):
+        return ChangeClass.RULE
     joined = "\n".join(changed_lines(before, after))
     if any(word.casefold() in joined.casefold() for word in _RULE_WORDS):
         return ChangeClass.RULE

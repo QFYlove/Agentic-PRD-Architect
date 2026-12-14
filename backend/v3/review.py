@@ -11,12 +11,13 @@ earlier findings.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from pydantic import ValidationError
 
 from backend.v3.base import Base, Invalid, NotFound
-from backend.v3.document import Documents
+from backend.v3.document import Documents, snapshot_matches
 from backend.v3.jobs import JobContext
 from backend.v3.llm import ReviewerOutput, ReviewFinding
 from backend.v3.models import (
@@ -31,7 +32,6 @@ from backend.v3.models import (
     JobKind,
     Link,
     PRDSection,
-    PRDVersion,
     Reviewer,
     ReviewResult,
     SectionStatus,
@@ -105,17 +105,28 @@ class Reviews(Base):
         sections = [s for s in all_sections if s.body.strip()]
         if not sections:
             raise Invalid("DOCUMENT_EMPTY", "There is no document to review yet.")
+        scope_codes = list(dict.fromkeys(scope or []))
+        requested = set(scope_codes)
+        if scope is not None:
+            sections = [
+                s
+                for s in sections
+                if s.code in requested and s.status is SectionStatus.DONE
+            ]
+            if not sections or len(sections) != len(requested):
+                raise Invalid(
+                    "INVALID_REVIEW_SCOPE",
+                    "Select existing, finished sections to review.",
+                )
         unfinished = [s for s in all_sections if s.status is not SectionStatus.DONE]
-        if unfinished and not scope:
+        if unfinished and scope is None:
             # Reviewing half a document produces findings about what is merely
             # not written yet. A scoped recheck of finished sections is fine.
             raise Invalid(
                 "DOCUMENT_INCOMPLETE",
                 f"{len(unfinished)} sections are not finished yet.",
             )
-        codes = {s.code for s in sections}
-        scope_codes = [c for c in (scope or []) if c in codes]
-        version = self._version_for_review(project_id)
+        version = self._version_for_review(project_id, all_sections)
         brief = self._brief_text(project_id)
         base_payload: dict[str, Any] = {
             "sections": [
@@ -125,6 +136,13 @@ class Reviews(Base):
             "scope": scope_codes,
             "brief": brief or "（审查已有 PRD，没有 Brief）",
         }
+        to_recheck = self.findings(
+            project_id,
+            "scope = 'prd' AND status IN ("
+            + ", ".join("?" for _ in RECHECK_STATUSES)
+            + ")",
+            RECHECK_STATUSES,
+        )
         previous = {
             reviewer: [
                 {
@@ -135,23 +153,16 @@ class Reviews(Base):
                     "status": f.status.value,
                     "section": f.related_sections[0] if f.related_sections else None,
                 }
-                for f in self.findings(
-                    project_id,
-                    "scope = 'prd' AND status IN ("
-                    + ", ".join("?" for _ in RECHECK_STATUSES)
-                    + ")",
-                    RECHECK_STATUSES,
-                )
+                for f in to_recheck
                 if reviewer in f.reviewers
                 and not (
                     f.status is FindingStatus.RESOLVED
                     and f.verification is Verification.RESOLVED
                 )
-                and (not scope_codes or set(f.related_sections) & set(scope_codes))
+                and (not requested or requested.intersection(f.related_sections))
             ]
             for reviewer in PRD_REVIEWERS
         }
-        version_number = version
 
         async def call(ctx: JobContext, reviewer: Reviewer) -> ReviewerOutput:
             output = await ctx.structured(
@@ -185,7 +196,7 @@ class Reviews(Base):
             if not outputs and first_error is not None:
                 raise first_error
             summary = self.aggregate(
-                project.id, ctx.job.id, outputs, version_number, scope_codes
+                project.id, ctx.job.id, outputs, version, scope_codes, sections
             )
             summary["failed_reviewers"] = failed
             return summary
@@ -193,11 +204,11 @@ class Reviews(Base):
         return self.jobs.start(
             project_id=project_id,
             kind=JobKind.REVIEW,
-            input={"scope": scope_codes, "version": version_number},
+            input={"scope": scope_codes, "version": version},
             runner=run,
         )
 
-    def _version_for_review(self, project_id: str) -> int | None:
+    def _version_for_review(self, project_id: str, sections: list[PRDSection]) -> int:
         """The version number of the text being reviewed.
 
         When the sections have changed since the last saved version, they are
@@ -206,19 +217,11 @@ class Reviews(Base):
         latest = self.store.scalar(
             "SELECT MAX(number) FROM v3_versions WHERE project_id = ?", (project_id,)
         )
-        sections = self.sections(project_id)
         if latest is not None:
-            snapshot = self.store.select(
-                PRDVersion,
-                "project_id = ? AND number = ?",
-                (project_id, int(latest)),
-            )[0]
-            before = {
-                (str(s["code"]), str(s["title"]), str(s["body"]))
-                for s in snapshot.sections
-            }
-            now_ = {(s.code, s.title, s.body) for s in sections}
-            if before == now_:
+            snapshot = self.documents.version(project_id, int(latest))
+            if snapshot_matches(
+                snapshot, sections, self.documents.export_markdown(project_id)
+            ):
                 return int(latest)
         return self.documents.create_version(
             project_id, source="review", actor="系统", note="审查前自动保存"
@@ -233,8 +236,25 @@ class Reviews(Base):
 
     # --- aggregation ------------------------------------------------------------
 
+    @staticmethod
+    def _reviewed_section(sections: list[PRDSection], ref: str) -> PRDSection | None:
+        """Resolve against the input snapshot, never against a later draft."""
+        text = ref.strip()
+        for section in sections:
+            if section.code == text:
+                return section
+        number = re.match(r"^§?\s*(\d+(?:\.\d+)*)", text)
+        if number:
+            return next((s for s in sections if s.num == number[1]), None)
+        return next((s for s in sections if s.title == text), None)
+
     def admit(
-        self, reviewer: Reviewer, output: ReviewerOutput, sections: list[PRDSection]
+        self,
+        reviewer: Reviewer,
+        output: ReviewerOutput,
+        sections: list[PRDSection],
+        *,
+        scoped: bool,
     ) -> tuple[list[Candidate], int]:
         """Keep findings that are in this reviewer's domain and have evidence."""
         bodies = [s.body for s in sections]
@@ -248,11 +268,10 @@ class Reviews(Base):
                 # Another reviewer's domain: one role never stands in for another.
                 filtered += 1
                 continue
-            section = (
-                self.resolve_section(sections[0].project_id, raw.section)
-                if sections
-                else None
-            )
+            section = self._reviewed_section(sections, raw.section)
+            if scoped and section is None:
+                filtered += 1
+                continue
             kept.append(
                 Candidate(reviewer, raw, section, evidence_found(raw.evidence, bodies))
             )
@@ -267,15 +286,20 @@ class Reviews(Base):
         outputs: dict[Reviewer, ReviewerOutput],
         version: int | None,
         scope: list[str],
+        sections: list[PRDSection],
     ) -> dict[str, Any]:
-        sections = self.sections(project_id)
         admitted: dict[Reviewer, list[Candidate]] = {}
         filtered: dict[Reviewer, int] = {}
         for reviewer, output in outputs.items():
             admitted[reviewer], filtered[reviewer] = self.admit(
-                reviewer, output, sections
+                reviewer, output, sections, scoped=bool(scope)
             )
 
+        # Calculate each role's blocking verdict before merging severities.
+        blocking = {
+            r: any(c.severity is Severity.MUST_FIX for c in kept)
+            for r, kept in admitted.items()
+        }
         # 1. Merge the same problem raised by different reviewers in this round.
         merged: list[Candidate] = []
         for reviewer in PRD_REVIEWERS:
@@ -306,6 +330,11 @@ class Reviews(Base):
                     twin.severity = candidate.severity
 
         existing = self.findings(project_id, "scope = 'prd'")
+        if scope:
+            requested = set(scope)
+            existing = [
+                f for f in existing if requested.intersection(f.related_sections)
+            ]
         created: list[str] = []
         updated: list[str] = []
         suppressed: list[str] = []
@@ -337,7 +366,6 @@ class Reviews(Base):
                         codes_by_reviewer.setdefault(reviewer, []).append(code)
             # 4. One stored result per reviewer, scored by code.
             for reviewer, output in outputs.items():
-                kept = admitted[reviewer]
                 self.store.insert(
                     ReviewResult(
                         id=new_id(),
@@ -350,7 +378,7 @@ class Reviews(Base):
                             :3
                         ],
                         risks=[r.strip() for r in output.risks if r.strip()][:3],
-                        blocking=any(c.severity is Severity.MUST_FIX for c in kept),
+                        blocking=blocking[reviewer],
                         dimension_scores=[
                             d.model_dump(mode="json") for d in output.dimension_scores
                         ],
@@ -363,10 +391,13 @@ class Reviews(Base):
                         created_at=now(),
                     )
                 )
-            for section in sections:
-                if section.needs_recheck and (not scope or section.code in scope):
-                    section.needs_recheck = False
-                    self.store.update(section)
+            if len(outputs) == len(PRD_REVIEWERS):
+                reviewed = {s.code: s for s in sections}
+                for section in self.sections(project_id):
+                    snapshot = reviewed.get(section.code)
+                    if snapshot and section.needs_recheck and section == snapshot:
+                        section.needs_recheck = False
+                        self.store.update(section)
             self.touch(self.project(project_id))
         return {
             "created": created,
@@ -530,12 +561,63 @@ class Reviews(Base):
             FindingEvent, "finding_id = ?", (finding.id,), order="created_at"
         )
 
-    def results(self, project_id: str) -> list[ReviewResult]:
-        """The latest result of each reviewer."""
+    def _review_job(self, project_id: str, job_id: str | None = None) -> Job | None:
         self.project(project_id)
-        latest: dict[Reviewer, ReviewResult] = {}
-        for result in self.store.select(
-            ReviewResult, "project_id = ?", (project_id,), order="created_at"
-        ):
-            latest[result.reviewer] = result
-        return [latest[r] for r in PRD_REVIEWERS if r in latest]
+        if job_id is not None:
+            job = self.store.get(Job, job_id)
+            if (
+                not job
+                or job.project_id != project_id
+                or job.kind is not JobKind.REVIEW
+            ):
+                raise NotFound("review")
+            return job
+        jobs = self.store.select(
+            Job,
+            "project_id = ? AND kind = 'review'",
+            (project_id,),
+            order="created_at DESC, rowid DESC LIMIT 1",
+        )
+        return jobs[0] if jobs else None
+
+    def batch(self, project_id: str, job_id: str | None = None) -> dict[str, Any]:
+        """A job, not a successful result, defines a review round."""
+        job = self._review_job(project_id, job_id)
+        if not job:
+            return {"batch": None, "items": []}
+        results = self.store.select(
+            ReviewResult, "project_id = ? AND job_id = ?", (project_id, job.id)
+        )
+        results.sort(key=lambda r: PRD_REVIEWERS.index(r.reviewer))
+        completed = {r.reviewer for r in results}
+        scope = job.input["scope"]
+        version = job.input["version"]
+        scope_sections = []
+        if scope and version is not None:
+            scope_sections = [
+                {k: s[k] for k in ("code", "num", "title")}
+                for s in self.documents.version(project_id, version).sections
+                if s["code"] in scope
+            ]
+        previous = self.store.scalar(
+            "SELECT id FROM v3_jobs WHERE project_id = ? AND kind = 'review' "
+            "AND (created_at, rowid) < "
+            "(SELECT created_at, rowid FROM v3_jobs WHERE id = ?) "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (project_id, job.id),
+        )
+        return {
+            "batch": {
+                "job_id": job.id,
+                "status": job.status.value,
+                "created_at": job.created_at.isoformat(),
+                "version_number": version,
+                "scope": scope,
+                "scope_sections": scope_sections,
+                "missing_reviewers": [
+                    r.value for r in PRD_REVIEWERS if r not in completed
+                ],
+                "previous_job_id": previous,
+            },
+            "items": [r.model_dump(mode="json") for r in results],
+        }

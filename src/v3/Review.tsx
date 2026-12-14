@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { DiffLines } from "./Document";
+import { DiffLines } from "./DiffLines";
 import { api } from "./api";
 import { running, type ProjectStore } from "./store";
 import type {
@@ -9,6 +9,8 @@ import type {
   Proposal,
   ProposalChange,
   Reviewer,
+  ReviewBatch,
+  ReviewReport,
   ReviewResult,
 } from "./types";
 import {
@@ -28,6 +30,8 @@ export function ReviewPanel({
   store,
   focus,
   sectionFilter,
+  reviewBusy,
+  onReview,
   onClearSection,
   onFocus,
   onClose,
@@ -35,6 +39,8 @@ export function ReviewPanel({
   store: ProjectStore;
   focus: string | null;
   sectionFilter: string | null;
+  reviewBusy: boolean;
+  onReview: (scope?: string[]) => Promise<void>;
   onClearSection: () => void;
   onFocus: (code: string) => void;
   onClose: () => void;
@@ -70,16 +76,18 @@ export function ReviewPanel({
   const pending = data.proposals.find(
     (p) => p.status === "pending" || p.status === "partial",
   );
-  const reviewing = running(store, "review");
-  const unfinished = sections.filter((s) => s.status !== "done").length;
-  const blocked = running(store) || unfinished > 0;
-  const optimizing = running(store, "optimize");
-  const hasReview = data.reviews.length > 0;
-  const lastReview = data.reviews.reduce<string | null>(
-    (latest, r) =>
-      latest === null || r.created_at > latest ? r.created_at : latest,
-    null,
+  const finished = sections.filter((s) => s.status === "done" && s.body.trim());
+  const unfinished = sections.length - finished.length;
+  const staleSections = new Set(
+    data.findings
+      .filter((f) => f.status === "stale")
+      .flatMap((f) => f.related_sections),
   );
+  const affected = finished.filter(
+    (s) => s.needs_recheck || staleSections.has(s.code),
+  );
+  const optimizing = running(store, "optimize");
+  const batch = data.reviews.batch;
 
   const decide = (finding: Finding, status: FindingStatus, note?: string) =>
     void store.act(() => api.decide(finding.id, status, note));
@@ -98,41 +106,21 @@ export function ReviewPanel({
         </button>
       </header>
 
-      {!hasReview ? (
+      {!batch ? (
         <div className="review-start">
           <p>
             产品、体验、技术、商业四个审查角色各自独立阅读全文，只提出有原文依据的问题，没有问题时可以不提。
           </p>
-          <button
-            type="button"
-            className="btn btn--primary"
-            disabled={blocked}
-            onClick={() =>
-              void store.startJob(() => api.review(projectId), "审查")
-            }
-          >
-            {reviewing ? "正在审查…" : "开始审查"}
-          </button>
           <p className="quiet">
             {unfinished > 0
               ? `还有 ${unfinished} 个章节没有完成，全部完成后才能审查全文。`
-              : "会调用 4 次模型，并行执行。"}
+              : "还没有审查记录。保存章节不需要审查。"}
           </p>
         </div>
       ) : (
         <>
           <p className="side__sub">
-            四个角色独立审查{lastReview ? ` · ${timeText(lastReview)}` : ""}
-            <button
-              type="button"
-              className="btn btn--text"
-              disabled={blocked}
-              onClick={() =>
-                void store.startJob(() => api.review(projectId), "审查")
-              }
-            >
-              {reviewing ? "正在审查…" : "重新审查全文"}
-            </button>
+            最近一轮审查 · {timeText(batch.created_at)}
           </p>
 
           <button
@@ -144,7 +132,26 @@ export function ReviewPanel({
             <Icon name={showSummaries ? "down" : "chevron"} />
             各角色结论
           </button>
-          {showSummaries && <Summaries results={data.reviews} />}
+          {showSummaries && (
+            <>
+              <BatchReports
+                key={batch.job_id}
+                projectId={projectId}
+                latest={data.reviews}
+              />
+              {unfinished === 0 &&
+                data.summary?.delivery_action !== "review" && (
+                  <button
+                    type="button"
+                    className="btn btn--text"
+                    disabled={reviewBusy}
+                    onClick={() => void onReview()}
+                  >
+                    重新审查全文
+                  </button>
+                )}
+            </>
+          )}
 
           <div className="filters">
             <div
@@ -193,9 +200,11 @@ export function ReviewPanel({
             <div className="calm">
               <p>没有待处理的意见。</p>
               <p className="quiet">
-                {data.findings.length === 0
-                  ? "四个角色都没有发现需要处理的问题。"
-                  : "处理过的意见在下面。"}
+                {data.findings.length > 0
+                  ? "处理过的意见在下面。"
+                  : batch.missing_reviewers.length > 0
+                    ? "部分或全部角色尚无本轮结论。"
+                    : "四个角色在本轮范围内都没有发现需要处理的问题。"}
               </p>
             </div>
           ) : (
@@ -215,8 +224,22 @@ export function ReviewPanel({
         </>
       )}
 
+      {unfinished > 0 && affected.length > 0 && (
+        <div className="review-start">
+          <p>正文尚未写完。可以先检查受影响的章节；这不是发布前的全文审查。</p>
+          <button
+            type="button"
+            className="btn btn--text"
+            disabled={reviewBusy}
+            onClick={() => void onReview(affected.map((s) => s.code))}
+          >
+            检查受影响的 {affected.length} 节（可选）
+          </button>
+        </div>
+      )}
+
       {pending ? (
-        <ProposalView store={store} proposal={pending} />
+        <ProposalView key={pending.id} store={store} proposal={pending} />
       ) : (
         accepted.length > 0 && (
           <div className="apply">
@@ -279,7 +302,95 @@ export function ReviewPanel({
   );
 }
 
-function Summaries({ results }: { results: ReviewResult[] }) {
+function BatchReports({
+  projectId,
+  latest,
+}: {
+  projectId: string;
+  latest: ReviewReport;
+}) {
+  const [history, setHistory] = useState<ReviewReport | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const { batch, items } = history ?? latest;
+  if (!batch) return null;
+  const previous = batch.previous_job_id;
+  const pending = batch.status === "queued" || batch.status === "running";
+  const scope = batch.scope_sections.map((s) => `第 ${s.num} 节「${s.title}」`);
+  const loadPrevious = async (id: string) => {
+    setLoading(true);
+    setFailed(false);
+    try {
+      setHistory(await api.reviews(projectId, id));
+    } catch {
+      setFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  };
+  return (
+    <section aria-label="评审批次">
+      <p>
+        <b>{history ? "历史评审" : "本轮评审"}</b> · 文档 v
+        {batch.version_number}
+        {" · "}
+        {batch.scope.length ? `定向复查：${scope.join("、")}` : "全文审查"}
+      </p>
+      <p className="quiet">
+        {new Date(batch.created_at).toLocaleString("zh-CN")} ·{" "}
+        {batchStatus(batch)}
+      </p>
+      <Summaries results={items} pending={pending} />
+      {previous && (
+        <button
+          type="button"
+          className="btn btn--text"
+          disabled={loading}
+          onClick={() => void loadPrevious(previous)}
+        >
+          {loading ? "正在读取…" : "查看上一轮评审"}
+        </button>
+      )}
+      {history && (
+        <button
+          type="button"
+          className="btn btn--text"
+          disabled={loading}
+          onClick={() => {
+            setHistory(null);
+            setFailed(false);
+          }}
+        >
+          返回最新评审
+        </button>
+      )}
+      {failed && <p role="alert">历史评审读取失败，请重试。</p>}
+    </section>
+  );
+}
+
+function batchStatus(batch: ReviewBatch): string {
+  switch (batch.status) {
+    case "queued":
+      return "等待审查";
+    case "running":
+      return "正在审查";
+    case "failed":
+      return "审查失败";
+    case "cancelled":
+      return "已取消";
+    case "succeeded":
+      return batch.missing_reviewers.length ? "部分角色未完成" : "已完成";
+  }
+}
+
+function Summaries({
+  results,
+  pending,
+}: {
+  results: ReviewResult[];
+  pending: boolean;
+}) {
   return (
     <ul className="summaries" data-testid="review-summaries">
       {REVIEWERS.map((r) => {
@@ -295,7 +406,9 @@ function Summaries({ results }: { results: ReviewResult[] }) {
                   {result.blocking && " · 有阻塞问题"}
                 </span>
               ) : (
-                <span className="quiet">没有完成</span>
+                <span className="quiet">
+                  {pending ? "等待本轮结果" : "本轮未完成"}
+                </span>
               )}
             </p>
             {result && (
@@ -510,9 +623,34 @@ function ProposalView({
 }) {
   const sections = store.data.sections?.items ?? [];
   const pending = proposal.changes.filter((c) => c.state === "pending");
-  const [chosen, setChosen] = useState<string[]>(
-    pending.filter((c) => !c.human_section).map((c) => c.id),
+  const [conflicts, setConflicts] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [chosen, setChosen] = useState<string[]>(() =>
+    pending
+      .filter((c) => !c.human_section && c.change_type !== "REMOVE")
+      .map((c) => c.id),
   );
+  const accepted = new Set(
+    store.data.findings
+      .filter((f) => f.status === "accepted" || f.status === "modified")
+      .map((f) => f.code),
+  );
+  const blocked = new Set(
+    pending
+      .filter((c) => {
+        const section = sections.find((s) => s.code === c.section_code);
+        return (
+          !section ||
+          section.row_version !== c.base_row_version ||
+          !c.finding_codes.every((code) => accepted.has(code)) ||
+          conflicts.includes(c.id)
+        );
+      })
+      .map((c) => c.id),
+  );
+  const selected = pending
+    .filter((c) => !blocked.has(c.id) && chosen.includes(c.id))
+    .map((c) => c.id);
   const toggle = (id: string) =>
     setChosen((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
@@ -524,6 +662,11 @@ function ProposalView({
       <p className="quiet">
         {proposal.objective} 勾选要应用的修改，没勾选的不会改动。
       </p>
+      {proposal.status === "partial" && (
+        <p className="quiet">
+          已应用的修改已保存。你可以继续应用或放弃剩余项。
+        </p>
+      )}
       {pending.length === 0 && <p className="quiet">没有可以应用的修改。</p>}
       <ol className="plist-changes">
         {pending.map((change) => {
@@ -533,12 +676,15 @@ function ProposalView({
               <label className="pchange__head">
                 <input
                   type="checkbox"
-                  checked={chosen.includes(change.id)}
+                  checked={selected.includes(change.id)}
+                  disabled={busy || blocked.has(change.id)}
                   onChange={() => toggle(change.id)}
                 />
                 <span>
-                  {CHANGE_TEXT[change.change_type]} 第 {section?.num} 节「
-                  {section?.title}」
+                  {CHANGE_TEXT[change.change_type]}{" "}
+                  {section
+                    ? `第 ${section.num} 节「${section.title}」`
+                    : `已删除的章节 ${change.section_code}`}
                   {change.new_title && ` → 新章节「${change.new_title}」`}
                 </span>
               </label>
@@ -549,11 +695,15 @@ function ProposalView({
                   · 处理 {change.finding_codes.join("、")}
                 </span>
               </p>
-              {change.human_section && (
+              {blocked.has(change.id) ? (
+                <p className="pchange__warn">
+                  无法应用到当前稿。下方保留原提案差异，请核对章节和采纳意见，或重新生成提案。
+                </p>
+              ) : change.human_section ? (
                 <p className="pchange__warn">
                   这一节是你写的。默认不勾选，确认改动后再应用。
                 </p>
-              )}
+              ) : null}
               {change.warnings.length > 0 && (
                 <p className="pchange__warn">
                   修改后缺少应保留的内容：{change.warnings.join("；")}
@@ -576,34 +726,39 @@ function ProposalView({
         <button
           type="button"
           className="btn btn--text"
-          onClick={() =>
-            void store.act(() => api.discard(proposal.id), "已放弃这个提案。")
-          }
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await store.act(
+                () => api.discard(proposal.id),
+                "已放弃未应用的修改。",
+              );
+            } finally {
+              setBusy(false);
+            }
+          }}
         >
-          放弃
+          {proposal.status === "partial" ? "放弃剩余项" : "放弃"}
         </button>
         <button
           type="button"
           className="btn btn--small"
-          disabled={chosen.length === 0}
-          onClick={() =>
-            void store
-              .act(async () => {
-                const result = await api.apply(proposal.id, chosen);
-                return result;
-              })
-              .then((result) => {
-                if (!result) return;
-                if (result.conflicts.length > 0) {
-                  // The section changed after the proposal was made.
-                  window.alert(
-                    `${result.conflicts.length} 处修改没有应用：对应章节在提案生成后被改过。`,
-                  );
-                }
-              })
-          }
+          disabled={busy || selected.length === 0}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              const result = await store.act(() =>
+                api.apply(proposal.id, selected),
+              );
+              if (result)
+                setConflicts((prev) => [...prev, ...result.conflicts]);
+            } finally {
+              setBusy(false);
+            }
+          }}
         >
-          应用 {chosen.length} 处修改
+          应用 {selected.length} 处修改
         </button>
       </div>
     </section>

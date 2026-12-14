@@ -15,7 +15,7 @@ import type {
   ProjectSummary,
   Proposal,
   Quality,
-  ReviewResult,
+  ReviewReport,
   Revision,
   Section,
   SectionList,
@@ -49,6 +49,7 @@ const MESSAGES: Record<string, string> = {
   BASELINE_EMPTY: "需求基线还是空的，先回答几个问题。",
   DOCUMENT_EMPTY: "还没有 PRD 正文。",
   DOCUMENT_INCOMPLETE: "还有章节没有完成，全部完成后才能审查全文。",
+  INVALID_REVIEW_SCOPE: "请选择仍然存在、已完成且有正文的章节复查。",
   NOTE_REQUIRED: "请写下你希望怎么改。",
   PROPOSAL_CLOSED: "这个提案已经处理过了。",
   EMPTY_TURN: "回答、跳过或补充一点内容后再发送。",
@@ -215,8 +216,10 @@ export class V3Api {
       "POST",
       sections ? { sections } : {},
     );
-  reviews = (id: string) =>
-    this.call<{ items: ReviewResult[] }>(`/projects/${id}/reviews`);
+  reviews = (id: string, jobId?: string) =>
+    this.call<ReviewReport>(
+      `/projects/${id}/reviews${jobId ? `?job_id=${encodeURIComponent(jobId)}` : ""}`,
+    );
   findings = (id: string, scope: "baseline" | "prd") =>
     this.call<{ items: Finding[] }>(`/projects/${id}/findings?scope=${scope}`);
   decide = (findingId: string, status: FindingStatus, note?: string) =>
@@ -248,6 +251,8 @@ export class V3Api {
     this.call<VersionDetail>(`/projects/${id}/versions/${n}`);
   saveVersion = (id: string, note: string) =>
     this.call<VersionSummary>(`/projects/${id}/versions`, "POST", { note });
+  publish = (id: string, version: number) =>
+    this.call<ProjectSummary>(`/projects/${id}/publish`, "POST", { version });
   diff = (id: string, a: number, b: number) =>
     this.call<{ sections: DiffSection[] }>(
       `/projects/${id}/versions/${a}/diff/${b}`,

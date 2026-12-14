@@ -74,7 +74,7 @@ export function BriefView({ store }: { store: ProjectStore }) {
             type="button"
             className="btn btn--text"
             disabled={running(store)}
-            title="Product Analyst 检查这份 Brief 的定位、用户、问题、场景、目标、方案、缺失信息和冲突。会调用一次模型。"
+            title={`Product Analyst 检查 v${brief.version} 当前已保存的段落，包括手动编辑。每个发现须引用该段原文。会调用一次模型。`}
             onClick={() =>
               void store.startJob(
                 () => api.analyze(projectId, brief.id),
@@ -246,8 +246,16 @@ function BriefCheck({
   store: ProjectStore;
   version: number;
 }) {
+  const check = [...(store.data.conversation?.messages ?? [])]
+    .reverse()
+    .find(
+      (m) =>
+        m.role === "ai" &&
+        m.kind === "analysis" &&
+        m.content.startsWith(`检查了 Product Brief v${version} 正文：`),
+    );
   const checked = store.data.baseline.filter(
-    (f) => f.brief_version === version,
+    (f) => f.brief_version === version && check?.finding_codes.includes(f.code),
   );
   const [open, setOpen] = useState(true);
   if (running(store, "analyze")) {
@@ -265,17 +273,27 @@ function BriefCheck({
       </p>
     );
   }
-  const ran = (store.data.conversation?.messages ?? []).some(
-    (m) =>
-      m.kind === "analysis" &&
-      m.content.startsWith(`检查了 Product Brief v${version}：`),
-  );
-  if (checked.length === 0) {
-    return ran ? (
-      <p className="banner" data-testid="brief-check">
-        检查了这份 Brief，没有发现需要处理的问题。
+  if (!check) {
+    const legacy = store.data.conversation?.messages.some(
+      (m) =>
+        m.kind === "analysis" &&
+        m.content.startsWith(`检查了 Product Brief v${version}：`),
+    );
+    return legacy ? (
+      <p className="banner">
+        此前只检查了需求基线。请重新检查以核对 Brief 正文。
       </p>
     ) : null;
+  }
+  const lastCheck = `上次检查（${timeText(check.created_at)}）针对任务开始时已保存的正文。之后的修改需重新检查。`;
+  const moved = checked.length < new Set(check.finding_codes).size;
+  if (checked.length === 0) {
+    return (
+      <p className="banner" data-testid="brief-check">
+        {lastCheck} {check.content}
+        {moved && "部分发现已在其他版本重新核对，这里不展示其他版本的依据。"}
+      </p>
+    );
   }
   const pending = checked.filter((f) => f.status === "open");
   const decide = (finding: Finding, status: FindingStatus) =>
@@ -286,6 +304,10 @@ function BriefCheck({
       data-testid="brief-check"
       aria-label="Brief 检查结果"
     >
+      <p className="quiet">
+        {lastCheck}
+        {moved && "部分发现已在其他版本重新核对，这里不展示其他版本的依据。"}
+      </p>
       <button
         type="button"
         className="more more--flush"
@@ -293,8 +315,8 @@ function BriefCheck({
         onClick={() => setOpen((v) => !v)}
       >
         <Icon name={open ? "down" : "chevron"} />
-        检查发现 {checked.length} 个问题
-        {pending.length > 0 && `，${pending.length} 个待你决定`}
+        {check.content}
+        {pending.length > 0 && `其中 ${pending.length} 个待你决定。`}
       </button>
       {open &&
         checked.map((f) => (

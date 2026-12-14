@@ -1,9 +1,9 @@
 """Product Brief, outline, per-section generation, editing, and versions.
 
 The Brief is assembled by code from the baseline, not written by a model: it is
-a snapshot of what the user has (and has not) confirmed, so every line traces
-to an item code. A confirmed Brief is frozen; the outline and the sections only
-ever read the latest confirmed one.
+a snapshot of what the user has (and has not) confirmed, with room for their
+own edits. A section keeps the version its outline or body was built from;
+confirming a later Brief does not rewrite that history.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from backend.v3.rules import (
     line_diff,
     markdown_document,
     renumber,
+    semantic_form,
     split_markdown,
     strip_internal_refs,
     summarize,
@@ -87,6 +88,46 @@ def _item_line(item: RequirementItem) -> str:
     label = STATUS_LABEL.get(item.status)
     prefix = f"[{label}] " if label else ""
     return f"- {prefix}{item.content}"
+
+
+def _brief_changes(before: Brief, after: Brief) -> tuple[set[str], bool]:
+    """Return changed item links and whether an unlinked Brief passage changed."""
+    old = {i["code"]: i for i in before.items}
+    new = {i["code"]: i for i in after.items}
+    changed = set(old) ^ set(new)  # Includes items rejected since the last Brief.
+    for code in old.keys() & new.keys():
+        # Older snapshots did not record source metadata. Its later presence
+        # alone is not evidence that a requirement changed.
+        old_item, new_item = old[code], new[code]
+        if any(old_item[k] != new_item[k] for k in old_item.keys() & new_item.keys()):
+            changed.add(code)
+
+    unlinked = False
+    previous = {s.key: s for s in before.sections}
+    for section in after.sections:
+        prior = previous.get(section.key)
+        if prior is None:
+            continue
+        if not (section.edited or prior.edited or section.key == "risks"):
+            continue  # For assembled item lists, only the changed item matters.
+        if semantic_form(prior.text) == semantic_form(section.text):
+            continue
+        codes = set(prior.item_codes) | set(section.item_codes)
+        changed.update(codes)
+        # Every generator receives the full Brief. Free text with no item
+        # links cannot be narrowed further, but is not a source of imports.
+        unlinked |= not codes
+    return changed, unlinked
+
+
+def snapshot_matches(
+    snapshot: PRDVersion, sections: list[PRDSection], markdown: str
+) -> bool:
+    # A reorder, renumber, title change or a change to stripped text still counts.
+    return snapshot.frozen_markdown == markdown and [
+        (s["code"], s["num"], s["level"], s["title"], s["body"])
+        for s in snapshot.sections
+    ] == [(s.code, s.num, s.level, s.title, s.body) for s in sections]
 
 
 class Documents(Base):
@@ -149,6 +190,9 @@ class Documents(Base):
                     "status": i.status.value,
                     "content": i.content,
                     "priority": i.priority.value,
+                    "source_kind": i.source_kind.value,
+                    "source_round": i.source_round,
+                    "source_quote": i.source_quote,
                 }
                 for i in items
             ],
@@ -185,11 +229,34 @@ class Documents(Base):
 
     def confirm_brief(self, brief_id: str) -> Brief:
         brief = self._owned_brief(brief_id)
-        if brief.confirmed_at is None:
+        if brief.confirmed_at is not None:
+            return brief
+        previous = self.confirmed_brief(brief.project_id)
+        advances = previous is None or brief.version > previous.version
+        if advances:
+            # An in-flight generation or review is using a specific baseline;
+            # don't let its later write bypass/clear this confirmation's flags.
+            self.ensure_idle(brief.project_id)
+        with self.store.transaction():
             brief.confirmed_at = now()
             self.store.update(brief)
+            if advances and previous is not None:
+                self._flag_brief_changes(previous, brief)
             self.touch(self.project(brief.project_id))
         return brief
+
+    def _flag_brief_changes(self, previous: Brief, brief: Brief) -> None:
+        changed, unlinked = _brief_changes(previous, brief)
+        if not (changed or unlinked):
+            return
+        for section in self.sections(brief.project_id):
+            if not section.body.strip() or section.needs_recheck:
+                continue
+            if not changed.isdisjoint(section.item_codes) or (
+                unlinked and section.source_brief_version is not None
+            ):
+                section.needs_recheck = True
+                self.store.update(section)
 
     def public_brief(self, brief: Brief) -> Brief:
         """The Brief as a reader sees it.
@@ -229,7 +296,7 @@ class Documents(Base):
     # --- outline --------------------------------------------------------------
 
     def start_outline(self, project_id: str) -> Job:
-        project = self.project(project_id)
+        self.project(project_id)
         self.ensure_idle(project_id)
         brief = self.confirmed_brief(project_id)
         if brief is None:
@@ -240,7 +307,6 @@ class Documents(Base):
                 "The document already has content; edit the outline instead.",
             )
         payload = {"brief": self._brief_payload(brief, with_codes=True)}
-        codes = {str(item["code"]) for item in brief.items}
 
         async def run(ctx: JobContext) -> dict[str, Any]:
             output = await ctx.structured(
@@ -249,7 +315,7 @@ class Documents(Base):
                 payload=payload,
                 schema=OutlineOutput,
             )
-            return self.apply_outline(project.id, output, codes)
+            return self.apply_outline(brief, output)
 
         return self.jobs.start(
             project_id=project_id,
@@ -258,10 +324,10 @@ class Documents(Base):
             runner=run,
         )
 
-    def apply_outline(
-        self, project_id: str, output: OutlineOutput, brief_codes: set[str]
-    ) -> dict[str, Any]:
+    def apply_outline(self, brief: Brief, output: OutlineOutput) -> dict[str, Any]:
+        project_id = brief.project_id
         project = self.project(project_id)
+        brief_codes = {str(i["code"]) for i in brief.items}
         levels = [entry.level for entry in output.sections]
         numbers = renumber(levels)
         codes = self.internal_codes(project_id)
@@ -285,6 +351,7 @@ class Documents(Base):
                     goal=strip_internal_refs(entry.goal.strip(), codes),
                     contents=[c.strip() for c in entry.contents if c.strip()],
                     item_codes=[c for c in entry.item_codes if c in brief_codes],
+                    source_brief_version=brief.version,
                     depends=[old_to_new[d] for d in entry.depends if d in old_to_new],
                     open_points=[p.strip() for p in entry.open_points if p.strip()],
                     origin=SectionOrigin.AI,
@@ -393,54 +460,60 @@ class Documents(Base):
         if brief is None:
             raise Invalid("BRIEF_NOT_CONFIRMED", "Confirm the Product Brief first.")
         sections = self.sections(project_id)
-        if codes:
-            targets = [s for s in sections if s.code in set(codes)]
-            human = [
-                s.code for s in targets if s.origin is SectionOrigin.HUMAN and s.body
-            ]
-            if human:
-                raise Conflict(
-                    "HUMAN_SECTION",
-                    "Sections you wrote are never regenerated; edit them instead.",
-                )
-        else:
-            targets = [
-                s
-                for s in sections
-                if s.status in (SectionStatus.PLANNED, SectionStatus.FAILED)
-            ]
+        requested = set(codes or [])
+        targets = []
+        for section in sections:
+            if requested and section.code not in requested:
+                continue
+            if section.origin is SectionOrigin.HUMAN and section.body:
+                if requested:
+                    raise Conflict(
+                        "HUMAN_SECTION",
+                        "Sections you wrote are never regenerated; edit them instead.",
+                    )
+                continue
+            if requested or section.status in (
+                SectionStatus.PLANNED,
+                SectionStatus.FAILED,
+            ):
+                targets.append(section)
         if not targets:
             raise Invalid("NOTHING_TO_GENERATE", "Every section already has content.")
-        target_codes = [s.code for s in targets]
         brief_payload = self._brief_payload(brief)
         brief_items = {str(i["code"]): i for i in brief.items}
 
         async def run(ctx: JobContext) -> dict[str, Any]:
             done: list[str] = []
             failed: list[str] = []
+            skipped: list[str] = []
             last_error: Exception | None = None
-            for code in target_codes:
-                section = self.section_by_code(project_id, code)
-                if section is None:
-                    continue
-                error = await self._generate_one(
+            for section in targets:  # never rebase a queued chapter onto a later edit
+                if not self.store.job_is_running(ctx.job.id):
+                    break
+                outcome = await self._generate_one(
                     ctx, section, brief_payload, brief_items
                 )
-                if error is None:
-                    done.append(code)
-                    continue
-                failed.append(code)
-                last_error = error
-                # A configuration problem fails every section the same way;
-                # stop instead of paying for N identical failures.
-                info = classify(error, has_best_version=False)
-                if info.recovery_action is RecoveryAction.CHECK_CONFIGURATION:
-                    break
+                if outcome is True:
+                    done.append(section.code)
+                elif outcome is False:
+                    skipped.append(section.code)
+                else:
+                    failed.append(section.code)
+                    last_error = outcome
+                    # Stop rather than paying for N identical configuration failures.
+                    info = classify(outcome, has_best_version=False)
+                    if info.recovery_action is RecoveryAction.CHECK_CONFIGURATION:
+                        break
             if not done and last_error is not None:
                 raise last_error
             version = None
-            if done and all(
-                s.status is SectionStatus.DONE for s in self.sections(project_id)
+            if (
+                done
+                and not skipped
+                and self.store.job_is_running(ctx.job.id)
+                and all(
+                    s.status is SectionStatus.DONE for s in self.sections(project_id)
+                )
             ):
                 version = self.create_version(
                     project_id,
@@ -449,12 +522,22 @@ class Documents(Base):
                     note=f"基于 Brief v{brief.version} 逐章生成",
                     section_codes=done,
                 ).number
-            return {"done": done, "failed": failed, "version": version}
+            return {
+                **ctx.job.result,
+                "done": done,
+                "failed": failed,
+                "skipped": skipped,
+                "version": version,
+            }
 
         return self.jobs.start(
             project_id=project_id,
             kind=JobKind.GENERATE,
-            input={"sections": target_codes},
+            input={
+                "sections": [s.code for s in targets],
+                "section_versions": {s.code: s.row_version for s in targets},
+                "brief_version": brief.version,
+            },
             runner=run,
         )
 
@@ -464,15 +547,18 @@ class Documents(Base):
         section: PRDSection,
         brief_payload: dict[str, Any],
         brief_items: dict[str, dict[str, Any]],
-    ) -> Exception | None:
-        """Write one section. Returns the error instead of raising, so one
-        failed section never discards the others."""
+    ) -> bool | Exception:
+        """True if written, False if superseded, otherwise an isolated error."""
+        expected_version = section.row_version
+        if not self.store.claim_generation(section, ctx.job.id):
+            return False
         all_sections = self.sections(section.project_id)
         payload = {
             "brief": brief_payload,
             "section": {
                 "num": section.num,
                 "title": section.title,
+                "row_version": expected_version,
                 "goal": section.goal,
                 "contents": section.contents,
                 "depends": section.depends,
@@ -490,9 +576,6 @@ class Documents(Base):
                 if s.position < section.position and s.summary
             ],
         }
-        section.status = SectionStatus.GENERATING
-        section.error = None
-        self.store.update(section)
         await ctx.emit("section_started", {"code": section.code, "num": section.num})
 
         async def on_delta(delta: str) -> None:
@@ -511,11 +594,12 @@ class Documents(Base):
             )
         except Exception as exc:
             info = classify(exc, has_best_version=False)
-            current = self.section_by_code(section.project_id, section.code)
-            if current is not None:
-                current.status = SectionStatus.FAILED
-                current.error = info.message
-                self.store.update(current)
+            section.status = SectionStatus.FAILED
+            section.error = info.message
+            if not self.store.finish_generated_section(
+                section, expected_version, ctx.job.id
+            ):
+                return False
             log_event(
                 LOGGER,
                 "section_failed",
@@ -531,21 +615,37 @@ class Documents(Base):
         # The prompt forbids internal codes; a model that writes one anyway
         # does not get it into the document.
         body = strip_internal_refs(body, self.internal_codes(section.project_id))
-        current = self.section_by_code(section.project_id, section.code)
-        if current is None:
-            return None
-        current.body = body
-        current.summary = summarize(body)
-        current.status = SectionStatus.DONE
-        current.origin = SectionOrigin.AI
-        current.row_version += 1
-        current.updated_at = now()
-        self.store.update(current)
+        before = section.body
+        section.body = body
+        section.summary = summarize(body)
+        section.status = SectionStatus.DONE
+        section.error = None
+        section.origin = SectionOrigin.AI
+        section.row_version = expected_version + 1
+        section.updated_at = now()
+        section.source_brief_version = brief_payload["version"]
+        if not self.store.finish_generated_section(
+            section, expected_version, ctx.job.id
+        ):
+            current = self.store.get(PRDSection, section.id)
+            candidate = {
+                "code": section.code,
+                "title": section.title,
+                "base_row_version": expected_version,
+                "current_row_version": current.row_version if current else None,
+                "source_brief_version": section.source_brief_version,
+                "before": current.body if current else before,
+                "after": body,
+            }
+            ctx.job.result.setdefault("conflicts", []).append(candidate)
+            self.store.append_generation_conflict(ctx.job.id, candidate)
+            await ctx.emit("section_conflict", {"code": section.code})
+            return False
         await ctx.emit(
             "section_done",
-            {"code": current.code, "body": body, "row_version": current.row_version},
+            {"code": section.code, "body": body, "row_version": section.row_version},
         )
-        return None
+        return True
 
     # --- editing --------------------------------------------------------------
 
@@ -559,12 +659,6 @@ class Documents(Base):
     ) -> dict[str, Any]:
         """Save a human edit with optimistic locking, then work out its impact."""
         section = self.owned_section(section_id)
-        if section.row_version != row_version:
-            raise Conflict(
-                "SECTION_CHANGED",
-                "Someone else changed this section. Reload it before saving.",
-                current=section.model_dump(mode="json"),
-            )
         before_body, before_title = section.body, section.title
         new_body = before_body if body is None else body.strip()
         new_title = (
@@ -579,17 +673,29 @@ class Documents(Base):
             section.summary = summarize(new_body)
             if new_body:
                 section.status = SectionStatus.DONE
+                section.error = None
             if change is not ChangeClass.FORMAT:
                 section.origin = SectionOrigin.HUMAN
             section.needs_recheck = False
             section.row_version += 1
             section.updated_at = now()
-            self.store.update(section)
+            if not self.store.update_section_if_current(section, row_version):
+                raise Conflict(
+                    "SECTION_CHANGED",
+                    "Someone else changed this section. Reload it before saving.",
+                    current=self.owned_section(section_id).model_dump(mode="json"),
+                )
             impact = self.impact_of(section, change)
             self.touch(self.project(section.project_id))
         return {"section": section, "impact": impact}
 
-    def impact_of(self, section: PRDSection, change: ChangeClass) -> dict[str, Any]:
+    def impact_of(
+        self,
+        section: PRDSection,
+        change: ChangeClass,
+        *,
+        preserve_findings: set[str] | None = None,
+    ) -> dict[str, Any]:
         """Deterministic impact of one changed section (no model call).
 
         A formatting change touches nothing. Any other change makes this
@@ -599,7 +705,12 @@ class Documents(Base):
         """
         if change is ChangeClass.FORMAT:
             return {"change": change.value, "sections": [], "stale": []}
-        stale = self._mark_stale(section.project_id, [section.code], note="章节已修改")
+        stale = self._mark_stale(
+            section.project_id,
+            [section.code],
+            note="章节已修改",
+            preserve_findings=preserve_findings,
+        )
         affected: list[str] = []
         if change in PROPAGATING:
             for other in self.sections(section.project_id):
@@ -614,16 +725,28 @@ class Documents(Base):
                     self.store.update(other)
                     affected.append(other.code)
             stale += self._mark_stale(
-                section.project_id, affected, note=f"{section.num} 已修改，需要复查"
+                section.project_id,
+                affected,
+                note=f"{section.num} 已修改，需要复查",
+                preserve_findings=preserve_findings,
             )
         return {"change": change.value, "sections": affected, "stale": stale}
 
-    def _mark_stale(self, project_id: str, codes: list[str], *, note: str) -> list[str]:
+    def _mark_stale(
+        self,
+        project_id: str,
+        codes: list[str],
+        *,
+        note: str,
+        preserve_findings: set[str] | None = None,
+    ) -> list[str]:
         if not codes:
             return []
         marked: list[str] = []
         for finding in self.findings(project_id, "scope = 'prd'"):
-            if finding.status not in STALEABLE:
+            if (
+                preserve_findings and finding.code in preserve_findings
+            ) or finding.status not in STALEABLE:
                 continue
             if not set(finding.related_sections) & set(codes):
                 continue
@@ -670,6 +793,7 @@ class Documents(Base):
             source=source,
             actor=actor,
             note=note.strip() or "保存版本",
+            frozen_markdown=self.export_markdown(project_id),
             finding_codes=finding_codes or [],
             section_codes=section_codes,
             sections=[
@@ -680,6 +804,7 @@ class Documents(Base):
                     "title": s.title,
                     "body": s.body,
                     "origin": s.origin.value,
+                    "source_brief_version": s.source_brief_version,
                 }
                 for s in sections
             ],
@@ -707,7 +832,9 @@ class Documents(Base):
             PRDVersion, "project_id = ?", (project_id,), order="number DESC"
         )
         return [
-            VersionSummary.model_validate(r.model_dump(exclude={"sections"}))
+            VersionSummary.model_validate(
+                r.model_dump(exclude={"sections", "frozen_markdown"})
+            )
             for r in rows
         ]
 
@@ -770,9 +897,13 @@ class Documents(Base):
     def export_markdown(self, project_id: str, number: int | None = None) -> str:
         project = self.project(project_id)
         if number is not None:
+            version = self.version(project_id, number)
+            if version.frozen_markdown is not None:
+                return version.frozen_markdown
+            # Pre-migration snapshots have no rendered artifact or saved title.
             rows = [
                 (int(s["level"]), str(s["num"]), str(s["title"]), str(s["body"]))
-                for s in self.version(project_id, number).sections
+                for s in version.sections
             ]
         else:
             rows = [
@@ -820,21 +951,34 @@ class Documents(Base):
 
     def sources_of(self, section_id: str) -> dict[str, Any]:
         section = self.owned_section(section_id)
-        items = {
-            i.code: i for i in self.items(section.project_id, include_rejected=True)
-        }
+        current_version = self.store.scalar(
+            "SELECT MAX(version) FROM v3_briefs WHERE project_id = ? "
+            "AND confirmed_at IS NOT NULL",
+            (section.project_id,),
+        )
+        source = self.store.select(
+            Brief,
+            "project_id = ? AND version = ? AND confirmed_at IS NOT NULL",
+            (section.project_id, section.source_brief_version),
+        )
+        items = {item["code"]: item for item in source[0].items} if source else {}
         findings: list[Finding] = [
             f
             for f in self.findings(section.project_id, "scope = 'prd'")
             if section.code in f.related_sections
         ]
         return {
+            "source_brief_version": source[0].version if source else None,
+            "current_brief_version": current_version,
             "items": [
                 {
                     "code": code,
-                    "group": GROUPS[items[code].group][0],
-                    "status": items[code].status.value,
-                    "content": items[code].content,
+                    "group": GROUPS[Group(items[code]["group"])][0],
+                    "status": items[code]["status"],
+                    "content": items[code]["content"],
+                    "source_kind": items[code].get("source_kind"),
+                    "source_round": items[code].get("source_round"),
+                    "source_quote": items[code].get("source_quote"),
                 }
                 for code in section.item_codes
                 if code in items

@@ -99,10 +99,10 @@ await page.waitForSelector(".sec__body");
 await shot("09-prd");
 
 // Review.
+await page.getByRole("button", { name: "发布前审查全文" }).click();
 const side = page.getByTestId("side-notes");
 if (!(await side.count()))
-  await page.getByRole("button", { name: /^审查/ }).click();
-await page.getByRole("button", { name: "开始审查" }).click();
+  await page.locator(".dtool").getByRole("button", { name: /^审查/ }).click();
 await idle();
 await shot("10-review");
 await page.locator(".anchor").first().click();
@@ -140,21 +140,21 @@ const editor = exception.locator("textarea");
 await editor.fill(
   (await editor.inputValue()).replace("长时间没有响应", "超过 30 分钟没有进度"),
 );
-await exception.getByRole("button", { name: "保存" }).click();
+await exception.getByRole("button", { name: "保存到草稿" }).click();
 await page.waitForTimeout(600);
 await shot("15-saved-impact");
 
 // Versions and compare.
-await page.locator(".vbtn").click();
+await page.getByRole("button", { name: "版本记录" }).click();
 await page.waitForTimeout(200);
 await shot("16-version-menu");
-const cmp = page.getByRole("menuitem", { name: /对比/ });
+const cmp = page.getByRole("button", { name: /^对比/ }).first();
 if (await cmp.count()) {
   await cmp.click();
   await page.waitForTimeout(500);
   await shot("17-compare");
-  await page.getByRole("button", { name: "退出对比" }).click();
 }
+await page.getByRole("dialog").getByRole("button", { name: "关闭" }).click();
 
 // Quality.
 await page.getByRole("button", { name: "质量" }).click();
@@ -162,9 +162,10 @@ await page.waitForTimeout(500);
 await shot("18-quality");
 
 // Export.
+await page.getByRole("button", { name: "版本记录" }).click();
 const [download] = await Promise.all([
   page.waitForEvent("download"),
-  page.getByRole("button", { name: "导出" }).click(),
+  page.getByRole("button", { name: "下载当前草稿" }).click(),
 ]);
 const path = `${out}/export.md`;
 await download.saveAs(path);

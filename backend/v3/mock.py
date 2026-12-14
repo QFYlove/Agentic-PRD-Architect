@@ -177,6 +177,8 @@ class MockGateway:
         if initial:
             clauses = _clauses(initial) or [initial.strip()]
             head, _, wanted = clauses[0].partition("支持")
+            if re.search(r"[不没无未否非]|禁止|拒绝", re.split(r"[，,]", head)[-1]):
+                wanted = ""  # Do not split a denied feature into an affirmative one.
             position = head.rstrip("，, ") if wanted and len(head) >= 4 else clauses[0]
             items.append(_user_item("position", position, "P0"))
             said.append(position)
@@ -216,7 +218,19 @@ class MockGateway:
             )
         for answer in this_round.get("answers", []):
             text = str(answer.get("answer") or "").strip()
+            # Declining the premise does not create a positive requirement
+            # from the question (or an ungrounded requirement called "no").
             if not text:
+                continue
+            if text.rstrip("。.!！ ").casefold() in {
+                "没有这个要求",
+                "没有这个需求",
+                "不是",
+                "否",
+                "no",
+                "not required",
+            }:
+                said.append(text)
                 continue
             items.append(
                 _user_item(str(answer.get("group") or "feature"), text[:300], "P1")
@@ -280,15 +294,52 @@ class MockGateway:
         by_group: dict[str, list[str]] = {}
         for item in baseline:
             by_group.setdefault(item["group"], []).append(item["code"])
-        any_code = [baseline[0]["code"]] if baseline else []
+        # In Brief mode the body (not the item list) decides whether a group is
+        # populated. Edits can fill an empty section or replace all of its items.
+        brief = payload.get("brief")
+        sections = {s["key"]: s for s in brief["sections"]} if brief else {}
+        section_keys = {
+            "position": "position",
+            "goal": "goals",
+            "problem": "problems",
+            "constraint": "constraints",
+            "feature": "features",
+            "scenario": "scenarios",
+        }
+
+        def body(group: str) -> str:
+            if brief:
+                section = sections.get(section_keys[group], {})
+                text = str(section.get("text", "")).strip()
+                return "" if text == "（暂无）" else text
+            return "\n".join(i["content"] for i in baseline if i["group"] == group)
+
+        def sources(*groups: str) -> dict[str, Any]:
+            citations = []
+            codes = []
+            for group in groups:
+                if not brief:
+                    codes.extend(by_group.get(group, [])[:2])
+                    continue
+                section = sections.get(section_keys[group])
+                if section and section["text"].strip():
+                    quote = section["text"].strip().splitlines()[0][:300]
+                    citations.append({"section_key": section["key"], "quote": quote})
+                    codes.extend(
+                        i["code"]
+                        for i in baseline
+                        if i["code"] in section["item_codes"] and i["content"] in quote
+                    )
+            return {"brief_citations": citations, "evidence_items": codes}
+
         findings: list[dict[str, Any]] = []
-        if not by_group.get("goal"):
+        if not body("goal") and body("position"):
             findings.append(
                 {
                     "kind": "gap",
                     "title": "产品目标还没有明确",
                     "severity": "should_fix",
-                    "evidence_items": by_group.get("position", any_code)[:2],
+                    **sources("position", "goal"),
                     "evidence": "需求基线里有产品定位，但没有任何产品目标条目。",
                     "problem": (
                         "没有目标，就无法判断 MVP 范围是否合适，也无法写验收标准。"
@@ -298,14 +349,13 @@ class MockGateway:
                     "confidence": 0.8,
                 }
             )
-        if by_group.get("constraint") and by_group.get("feature"):
+        if body("constraint") and body("feature"):
             findings.append(
                 {
                     "kind": "conflict",
                     "title": "功能范围可能超出资源约束",
                     "severity": "should_fix",
-                    "evidence_items": by_group["constraint"][:1]
-                    + by_group["feature"][:2],
+                    **sources("constraint", "feature"),
                     "evidence": "约束条目限制了资源，功能条目却没有做取舍。",
                     "problem": "按当前范围，约束内可能无法完成全部功能。",
                     "impact": "范围不收敛会让 PRD 的 P0 失去意义。",
@@ -313,13 +363,15 @@ class MockGateway:
                     "confidence": 0.6,
                 }
             )
-        if by_group.get("scenario"):
+        if body("scenario") and not any(
+            word in body("scenario") for word in ("失败", "中断")
+        ):
             findings.append(
                 {
                     "kind": "scenario",
                     "title": "核心场景缺少失败处理",
                     "severity": "optional",
-                    "evidence_items": by_group["scenario"][:1],
+                    **sources("scenario"),
                     "evidence": "场景条目只描述了顺利完成的情况。",
                     "problem": "没有说明失败或中断时用户会怎样。",
                     "impact": "异常处理章节会缺少依据。",
@@ -327,13 +379,13 @@ class MockGateway:
                     "confidence": 0.7,
                 }
             )
-        if by_group.get("problem"):
+        if "多个工具之间切换" in body("problem"):
             findings.append(
                 {
                     "kind": "opportunity",
                     "title": "把多步操作合并为一步",
                     "severity": "optional",
-                    "evidence_items": by_group["problem"][:1],
+                    **sources("problem"),
                     "evidence": "用户问题条目提到需要在多个工具之间切换。",
                     "problem": "现有方案要求用户自己串联多个步骤。",
                     "impact": "合并后可以成为主要差异点。",

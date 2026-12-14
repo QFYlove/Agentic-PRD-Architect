@@ -291,24 +291,16 @@ class JobManager:
                 trace_id=job.trace_id,
             )
             job.finished_at = now()
-            job.latest_sequence += 1
-            self.store.update(job)
-            self.store.append_job_event(
-                JobEvent(
-                    job_id=job.id,
-                    sequence=job.latest_sequence,
-                    event="job_failed",
-                    payload={"error": job.error.model_dump(mode="json")},
-                    created_at=now(),
-                )
+            self._record(
+                job, "job_failed", {"error": job.error.model_dump(mode="json")}
             )
+        # Includes pre-migration orphans: the old code could leave a generating
+        # row behind even when the cancelling job had already become terminal.
+        self.store.release_interrupted_sections()
         return [job.id for job in stale]
 
     async def shutdown(self) -> None:
-        tasks = list(self._tasks.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(self.cancel(job_id) for job_id in list(self._tasks)))
 
     # --- queries ------------------------------------------------------------
 
@@ -371,8 +363,9 @@ class JobManager:
         context = JobContext(self, job)
         job.status = JobStatus.RUNNING
         job.started_at = now()
-        self.store.update(job)
-        await self.emit(job, "job_started", {"kind": job.kind.value})
+        if not await self.emit(job, "job_started", {"kind": job.kind.value}):
+            self._tasks.pop(job.id, None)
+            return
         log_event(
             LOGGER,
             "job_started",
@@ -413,15 +406,10 @@ class JobManager:
         job.cost = estimate_cost(
             _as_token_usage(job.usage), self.settings, is_mock=self.gateway.is_mock
         )
-        callback = self._on_finish.pop(job.id, None)
-        if callback is not None:
-            try:
-                callback(job)
-            except Exception as exc:  # pragma: no cover - defensive
-                log_exception(LOGGER, "job_finish_hook_failed", exc, job_id=job.id)
-        self.store.update(job)
-        await self.emit(job, event, payload)
+        recorded = await self.emit(job, event, payload)
         self._tasks.pop(job.id, None)
+        if not recorded:
+            return
         log_event(
             LOGGER,
             "job_finished",
@@ -434,11 +422,31 @@ class JobManager:
         )
 
     async def cancel(self, job_id: str) -> Job:
-        self.get(job_id)
+        job = self.get(job_id)
         task = self._tasks.get(job_id)
         if task is not None and not task.done():
-            task.cancel()
+            if job.status not in TERMINAL_JOB_STATUSES:
+                # Generation fences late writes in SQLite, so revoke its owner
+                # before waiting for a cancellation-resistant stream. A queued
+                # task may never enter _run at all. Other running job kinds
+                # keep their project lock until their runner has unwound.
+                if job.kind is JobKind.GENERATE or job.status is JobStatus.QUEUED:
+                    buffer = self._buffers.get(job_id)
+                    if buffer:
+                        job.latest_sequence = max(
+                            job.latest_sequence, buffer[-1].sequence
+                        )
+                    job.status = JobStatus.CANCELLED
+                    job.finished_at = now()
+                    job.cost = estimate_cost(
+                        _as_token_usage(job.usage),
+                        self.settings,
+                        is_mock=self.gateway.is_mock,
+                    )
+                    await self.emit(job, "job_cancelled", {})
+                task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            self._tasks.pop(job_id, None)
         return self.get(job_id)
 
     async def wait(self, job_id: str, seconds: float = 10) -> Job:
@@ -449,7 +457,7 @@ class JobManager:
 
     # --- events -------------------------------------------------------------
 
-    async def emit(self, job: Job, event: str, payload: dict[str, Any]) -> None:
+    def _record(self, job: Job, event: str, payload: dict[str, Any]) -> JobEvent | None:
         job.latest_sequence += 1
         envelope = JobEvent(
             job_id=job.id,
@@ -458,15 +466,34 @@ class JobManager:
             payload=payload,
             created_at=now(),
         )
-        if event not in TRANSIENT_EVENTS:
+        if event in TRANSIENT_EVENTS:
+            return envelope if self.store.job_is_running(job.id) else None
+        with self.store.transaction():
+            if not self.store.update_active_job(job):
+                return None
             self.store.append_job_event(envelope)
-            self.store.update(job)
+            if event in TERMINAL_EVENTS and job.kind is JobKind.GENERATE:
+                self.store.release_interrupted_sections(job.id)
+        if event in TERMINAL_EVENTS:
+            callback = self._on_finish.pop(job.id, None)
+            if callback is not None:
+                try:
+                    callback(job)
+                except Exception as exc:  # pragma: no cover - defensive
+                    log_exception(LOGGER, "job_finish_hook_failed", exc, job_id=job.id)
+        return envelope
+
+    async def emit(self, job: Job, event: str, payload: dict[str, Any]) -> bool:
+        envelope = self._record(job, event, payload)
+        if envelope is None:
+            return False
         buffer = self._buffers.get(job.id)
         condition = self._conditions.get(job.id)
         if buffer is not None and condition is not None:
             async with condition:
                 buffer.append(envelope)
                 condition.notify_all()
+        return True
 
     def replay(self, job_id: str, after_sequence: int) -> list[JobEvent]:
         buffer = self._buffers.get(job_id)

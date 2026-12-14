@@ -66,10 +66,10 @@ test("idea → exploration → brief → PRD → review → optimise → export"
   await expect(page.getByText(/正在生成/)).toHaveCount(0, { timeout: 20_000 });
 
   // Four reviewers.
+  await page.getByRole("button", { name: "发布前审查全文" }).click();
   if (!(await page.getByTestId("side-notes").count())) {
-    await page.getByRole("button", { name: /^审查/ }).click();
+    await page.locator(".dtool").getByRole("button", { name: /^审查/ }).click();
   }
-  await page.getByRole("button", { name: "开始审查" }).click();
   await expect(page.getByTestId("findings")).toBeVisible({ timeout: 20_000 });
   await page.getByRole("button", { name: "各角色结论" }).click();
   await expect(
@@ -86,12 +86,15 @@ test("idea → exploration → brief → PRD → review → optimise → export"
   await page.getByRole("button", { name: "按采纳的意见修改" }).click();
   await expect(page.getByTestId("proposal")).toBeVisible({ timeout: 20_000 });
   await page.getByRole("button", { name: /应用 \d+ 处修改/ }).click();
-  await expect(page.locator(".vbtn b")).toHaveText("v2");
+  await expect(page.getByTestId("proposal")).toHaveCount(0);
+  await page.getByRole("button", { name: "版本记录" }).click();
+  const history = page.getByRole("dialog", { name: "版本记录" });
+  await expect(history.getByRole("button", { name: /^v2/ })).toBeVisible();
 
   // Export without internal markers.
   const [download] = await Promise.all([
     page.waitForEvent("download"),
-    page.getByRole("button", { name: "导出" }).click(),
+    history.getByRole("button", { name: "下载当前草稿" }).click(),
   ]);
   const stream = await download.createReadStream();
   const chunks: Buffer[] = [];
@@ -131,7 +134,7 @@ test("a human edit is saved with its impact and never lost on reload", async ({
   await editor.fill(
     (await editor.inputValue()) + "\n- 我自己加的规则：最多重试 3 次。",
   );
-  await section.getByRole("button", { name: "保存" }).click();
+  await section.getByRole("button", { name: "保存到草稿" }).click();
   await expect(page.getByTestId("toast")).toContainText("已保存");
   await expect(section.locator(".sec__by")).toHaveText("你写的");
 
@@ -207,10 +210,10 @@ test("an idea project can check its Brief, and the Brief shows no internal codes
   await expect(page.getByTestId("paper")).not.toContainText(
     /\b(POS|USR|PRB|SCN|GOAL|FR)-\d+\b/,
   );
+  await page.getByRole("button", { name: "发布前审查全文" }).click();
   if (!(await page.getByTestId("side-notes").count())) {
-    await page.getByRole("button", { name: /^审查/ }).click();
+    await page.locator(".dtool").getByRole("button", { name: /^审查/ }).click();
   }
-  await page.getByRole("button", { name: "开始审查" }).click();
   await page
     .getByRole("button", { name: "各角色结论" })
     .click({ timeout: 20_000 });

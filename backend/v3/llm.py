@@ -69,11 +69,17 @@ class Opportunity(Strict):
     assumptions: list[str] = Field(min_length=1, max_length=5)
 
 
+class BriefCitation(Strict):
+    section_key: str = Field(min_length=1, max_length=80)
+    quote: str = Field(min_length=1, max_length=600)
+
+
 class AnalystFinding(Strict):
     kind: AnalystKind
     title: str = Field(min_length=1, max_length=120)
     severity: Severity
     evidence_items: list[str] = Field(default_factory=list, max_length=10)
+    brief_citations: list[BriefCitation] = Field(default_factory=list, max_length=5)
     evidence: str = Field(min_length=1, max_length=800)
     problem: str = Field(min_length=1, max_length=1000)
     impact: str = Field(default="", max_length=600)

@@ -298,6 +298,7 @@ class Project(Strict):
     round: int
     doc_title: str = ""
     outline_confirmed_at: datetime | None = None
+    published_version: int | None = None
     created_at: datetime
     updated_at: datetime
     deleted_at: datetime | None = None
@@ -412,6 +413,8 @@ class PRDSection(Strict):
     status: SectionStatus
     summary: str = ""
     needs_recheck: bool = False
+    source_brief_version: int | None = None
+    generation_job_id: str | None = None
     error: str | None = None
     row_version: int
     updated_at: datetime
@@ -431,6 +434,7 @@ class VersionSummary(Strict):
 
 
 class PRDVersion(VersionSummary):
+    frozen_markdown: str | None = None
     sections: list[dict[str, Any]] = Field(default_factory=list)
 
 
